@@ -187,7 +187,7 @@ PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
         <button class="btn ghost" type="submit" formaction="/audit.xlsx">下载 Excel（可审计工作簿）</button>
         <div class="meta">2–4 份，单份 ≤ 4MB，UTF-8 编码（可带 BOM）</div>
       </form>
-      <p style="margin-top:26px">没有单据？<a href="/demo">用三家样例跑一次</a>　·　<a href="/clearance/demo">多单工程清标</a>　·　<a href="/real">真实单据实测</a>　·　<a href="/review">解析校对台</a>　·　<a href="/ledger">可信账本</a></p>
+      <p style="margin-top:26px">没有单据？<a href="/demo">用三家样例跑一次</a>　·　<a href="/clearance">多单工程清标</a>　·　<a href="/real">真实单据实测</a>　·　<a href="/review">解析校对台</a>　·　<a href="/ledger">可信账本</a></p>
     </div>
 
     <div class="card">
@@ -218,7 +218,7 @@ ERR = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 </div></body></html>"""
 
 NAV = """<div class="nav"><b>装明白 · 可计算审计</b>
-<a href="/" style="margin-left:18px">重新上传</a><a href="/demo">样例演示</a><a href="/clearance/demo">多单清标</a><a href="/real">真实单据</a><a href="/perceive">图片识别</a><a href="/review">解析校对</a><a href="/inquiry">问询单</a><a href="/inquiry/demo">对照问询单</a><a href="/inquiry/batch">三家对照</a><a href="/followup">落实情况</a><a href="/diff">两版对比</a><a href="/history">审计历史</a><a href="/ledger">可信账本</a><a href="/metrics?fmt=json">监控指标</a>
+<a href="/" style="margin-left:18px">重新上传</a><a href="/demo">样例演示</a><a href="/clearance">多单清标</a><a href="/real">真实单据</a><a href="/perceive">图片识别</a><a href="/review">解析校对</a><a href="/inquiry">问询单</a><a href="/inquiry/demo">对照问询单</a><a href="/inquiry/batch">三家对照</a><a href="/followup">落实情况</a><a href="/diff">两版对比</a><a href="/history">审计历史</a><a href="/ledger">可信账本</a><a href="/metrics?fmt=json">监控指标</a>
 <span class="right">浏览器 Ctrl/⌘+P 可另存为 PDF · <a href="/health">健康检查</a></span></div>"""
 
 
@@ -1581,20 +1581,7 @@ def metrics(fmt: str = "prom"):
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
-@app.get("/api/clearance/demo")
-def api_clearance_demo():
-    """多单工程清标对照 JSON（基于内置三单样例，零依赖确定性输出）。"""
-    _METRICS["clearance_runs"] += 1
-    paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
-    return JSONResponse(clearance_mod.clearance_from_paths(paths))
-
-
-@app.get("/clearance/demo", response_class=HTMLResponse)
-def clearance_demo():
-    """多单工程清标可视化页面（不平衡报价 / 零单价红线 / 拆项聚集度 / 可核对质量分）。"""
-    _METRICS["clearance_runs"] += 1
-    paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
-    data = clearance_mod.clearance_from_paths(paths)
+def _render_clearance_html(data, source_label="内置三单样例"):
     rank_rows = "".join(
         "<tr><td>#%d</td><td>%s</td><td>%s</td><td><b>%s</b></td><td>%.1f / 100</td><td>%s</td></tr>" % (
             r["rank"], html_mod.escape(r["quote"]), fmt_money(r["nominal_total"]),
@@ -1614,10 +1601,10 @@ def clearance_demo():
             html_mod.escape(a["quote"]), html_mod.escape(str(a["row"])), html_mod.escape(a["item"]),
             html_mod.escape(a["cid"]), html_mod.escape(a["expected_unit"]), html_mod.escape(a["actual_unit"]),
         ) for a in dim_alerts
-    ) or '<tr><td colspan="5">本次三单未检出 ㎡ ↔ m 跨量纲错写（C7 红队 A3 专项守门已启用）</td></tr>'
-    body = f"""
+    ) or '<tr><td colspan="5">未检出 ㎡ ↔ m 跨量纲错写（C7 红队 A3 专项守门已启用）</td></tr>'
+    return f"""
     <h1>多单工程清标对照（Bid Clearance v1 · C1–C7）</h1>
-    <p class="note">清标指纹：<code>{html_mod.escape(data['clearance_fingerprint'])}</code> ｜ 边界：{html_mod.escape(data['boundary'])}</p>
+    <p class="note">数据来源：{html_mod.escape(source_label)} ｜ 清标指纹：<code>{html_mod.escape(data['clearance_fingerprint'])}</code> ｜ 边界：{html_mod.escape(data['boundary'])}</p>
     <h2>一、真实成本排序与可核对质量分</h2>
     <table><thead><tr><th>排名</th><th>报价方</th><th>名义总价</th><th>补漏后真实成本</th><th>可核对质量分</th><th>开口敞口等级</th></tr></thead>
     <tbody>{rank_rows}</tbody></table>
@@ -1627,8 +1614,124 @@ def clearance_demo():
     <h2>三、C7 单单量纲错写红线（㎡ ↔ m，共 {len(dim_alerts)} 项）</h2>
     <table><thead><tr><th>报价方</th><th>原表行</th><th>项目名称</th><th>工序概念</th><th>默认量纲 → 实写单位</th></tr></thead>
     <tbody>{dim_rows}</tbody></table>
+    <p style="margin-top:20px"><a href="/clearance">重新上传多单清标</a>　·　<a href="/clearance/demo">看三单样例清标</a></p>
+    """
+
+
+@app.get("/clearance", response_class=HTMLResponse)
+def clearance_upload_page():
+    """多单工程清标上传页：支持用户上传 2~4 份 CSV/XLSX 现场跑 C1-C7 清标。"""
+    body = """
+    <h1>多单工程清标（上传 2–4 份报价单）</h1>
+    <p class="note">覆盖 C1 不平衡报价（≥±40%）、C2 零/负单价、C3 恶意拆项聚集、C4 开口条款敞口、C5 真实成本排序、C6 可核对质量分、C7 单单量纲错写（㎡↔m）。</p>
+    <form action="/clearance" method="post" enctype="multipart/form-data" style="margin:18px 0;padding:18px;border:1px solid #DCDCD6;background:#fff">
+      <p><label>选择 2–4 份报价单（CSV / XLSX）：<br><input type="file" name="files" multiple required accept=".csv,.xlsx" style="margin-top:8px"></label></p>
+      <p style="margin-top:12px">
+        <label>户型模板：
+          <select name="template_key">
+            <option value="old_house">老房翻新（39 项）</option>
+            <option value="new_house">新房毛坯（28 项）</option>
+          </select>
+        </label>
+        <label style="margin-left:16px">报价范围：
+          <select name="scope">
+            <option value="full">全包 / 含主材</option>
+            <option value="base">基础施工 / 不含主材</option>
+          </select>
+        </label>
+      </p>
+      <p style="margin-top:16px">
+        <button type="submit" style="padding:9px 18px;background:#002FA7;color:#fff;border:0;cursor:pointer">开始多单清标</button>
+        <a href="/clearance/demo" style="margin-left:14px">直接用内置三单样例体验 →</a>
+      </p>
+    </form>
     """
     return _sub_page(body)
+
+
+async def _run_uploaded_clearance(files, template_key="old_house", scope="full"):
+    if not files or len(files) < 2 or len(files) > MAX_FILES:
+        raise ValueError("多单清标请上传 2–4 份报价单文件")
+    tmp = tempfile.mkdtemp(prefix="zmb_clr_")
+    saved = []
+    try:
+        for i, f in enumerate(files, start=1):
+            raw = await f.read()
+            if not raw.strip() or len(raw) > MAX_BYTES:
+                raise ValueError("文件为空或超过 4MB 限制: %s" % (f.filename or f"quote_{i}"))
+            ext = os.path.splitext(f.filename or "")[1].lower()
+            if ext not in (".csv", ".xlsx"):
+                ext = ".csv"
+            stem = _label_from_name(f.filename or f"quote_{i}")
+            dst = os.path.join(tmp, f"{stem}_{i}{ext}")
+            with open(dst, "wb") as w:
+                w.write(raw)
+            ok, info = doc_gate.gate_file(dst, f.filename or dst)
+            if not ok:
+                raise WrongDocTypeError(info.get("message") or f"非报价单文件: {f.filename}")
+            saved.append(dst)
+        _METRICS["clearance_runs"] += 1
+        return clearance_mod.clearance_from_paths(saved, template_key=template_key, scope=scope)
+    finally:
+        for p in saved:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmp)
+        except OSError:
+            pass
+
+
+@app.post("/clearance", response_class=HTMLResponse)
+async def clearance_upload_submit(request: Request, files: List[UploadFile] = File(default=None),
+                                  template_key: str = Form(default="old_house"),
+                                  scope: str = Form(default="full")):
+    ok, _ = _rate_ok(request, "clearance")
+    if not ok:
+        return _err("请求过于频繁", "请稍后再试", 429)
+    try:
+        data = await _run_uploaded_clearance(files, template_key=template_key, scope=scope)
+    except (ValueError, WrongDocTypeError) as e:
+        return _err("清标输入不通过", str(e), 400)
+    except Exception as e:  # noqa: BLE001
+        return _err("清标执行失败", str(e), 500)
+    return _sub_page(_render_clearance_html(data, source_label="用户上传 %d 份报价单" % len(files)))
+
+
+@app.post("/api/clearance")
+async def api_clearance_upload(request: Request, files: List[UploadFile] = File(default=None),
+                               template_key: str = Form(default="old_house"),
+                               scope: str = Form(default="full")):
+    """程序化多单工程清标接口（上传 2-4 份 CSV/XLSX，返回 C1-C7 清标 JSON）。"""
+    ok, _ = _rate_ok(request, "api")
+    if not ok:
+        return JSONResponse({"error": "rate limited"}, status_code=429)
+    try:
+        data = await _run_uploaded_clearance(files, template_key=template_key, scope=scope)
+        return JSONResponse(data)
+    except (ValueError, WrongDocTypeError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.get("/api/clearance/demo")
+def api_clearance_demo():
+    """多单工程清标对照 JSON（基于内置三单样例，零依赖确定性输出）。"""
+    _METRICS["clearance_runs"] += 1
+    paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
+    return JSONResponse(clearance_mod.clearance_from_paths(paths))
+
+
+@app.get("/clearance/demo", response_class=HTMLResponse)
+def clearance_demo():
+    """多单工程清标可视化页面（不平衡报价 / 零单价红线 / 拆项聚集度 / 可核对质量分 / C7 量纲错写）。"""
+    _METRICS["clearance_runs"] += 1
+    paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
+    data = clearance_mod.clearance_from_paths(paths)
+    return _sub_page(_render_clearance_html(data, source_label="内置三单样例"))
 
 
 if __name__ == "__main__":
