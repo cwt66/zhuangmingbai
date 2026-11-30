@@ -67,8 +67,9 @@ OBS 上另有一份 2026-10-29 的**历史快照**——AK 于 11-07 被判失�
 
 > 边界同样明确：只判断漏没漏、重没重，不判断贵不贵；样本量只支持存在性证明，不外推总体召回率。
 
-**给智能体调用**：`python3 mcp_server.py --self-test` 可自测一个零依赖 MCP server
-（3 个工具 / 3 个资源 / 1 个审查 prompt），CodeArts 或任意 MCP host 可直接调用审计能力；
+**给智能体调用与多单清标**：`python3 mcp_server.py --self-test` 可自测一个零依赖 MCP server
+（**4 个工具（含 `compare_bids_clearance` 多单工程清标）** / 3 个资源 / 1 个审查 prompt），CodeArts 或任意 MCP host 可直接调用审计与清标能力；
+扩展清标引擎 `src/bid_clearance.py`（C1 不平衡报价 / C2 零负单价 / C3 恶意拆项 / C4 开口敞口 / C5 真实成本排序 / C6 可核对质量分 / C7 单单量纲错写 `㎡↔m`）可通过 `/clearance/demo`、`/api/clearance/demo` 访问，系统监控指标见 `/metrics`；
 可靠性另见 `benchmark/reliability.py`（弃答 3/3、误拒 0/3、pass^3 2/2，服务器实测）。
 真实 LLM A/B 也已跑通（MaaS `openpangu-2.0-flash`，3 单据×3 次）：LLM 直读漏项集合两两 Jaccard 多为 0，规则侧指纹恒同；口径与限制见 `benchmark/leaderboard.md`。
 

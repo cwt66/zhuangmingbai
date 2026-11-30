@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 import doc_gate  # noqa: E402
+import bid_clearance  # noqa: E402
 import pipeline  # noqa: E402
 
 SERVER_INFO = {"name": "zhuangmingbai-audit", "version": "0.6.0"}
@@ -84,6 +85,16 @@ TOOLS = [
         "description": "列出可直接试跑的样例与真实单据，供 agent 选择输入。",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "compare_bids_clearance",
+        "description": "多单工程清标对照：对 2~4 份报价单执行不平衡报价预警（偏离中位数 >= ±40%）、零/负单价红线、恶意拆项聚集度、开口条款敞口占比、真实成本排序与可核对质量分（0-100）。",
+        "inputSchema": {"type": "object", "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4,
+                      "description": "仓库内相对路径列表，如 ['data/samples/company_a.csv','data/samples/company_b.csv','data/samples/company_c.csv']"},
+            "template": {"type": "string", "enum": ["old_house", "new_house"], "default": "old_house"},
+            "scope": {"type": "string", "enum": ["full", "base"], "default": "full"}},
+            "required": ["paths"]},
+    },
 ]
 
 RESOURCES = [
@@ -129,6 +140,18 @@ def do_tool(name, args):
                 for p in sorted(d.glob("*.csv")):
                     items.append({"path": p.relative_to(ROOT).as_posix(), "bytes": p.stat().st_size})
         return {"content": [{"type": "text", "text": json.dumps(items, ensure_ascii=False)}]}
+
+    if name == "compare_bids_clearance":
+        raw_paths = args.get("paths") or []
+        if not isinstance(raw_paths, list) or len(raw_paths) < 2:
+            raise ValueError("compare_bids_clearance 至少需要 2 份报价单路径")
+        template = args.get("template", "old_house")
+        scope = args.get("scope", "full")
+        if template not in ("old_house", "new_house") or scope not in ("full", "base"):
+            raise ValueError("template/scope 取值不合法")
+        checked = [safe_path(rp) for rp in raw_paths[:4]]
+        res = bid_clearance.clearance_from_paths(checked, template_key=template, scope=scope)
+        return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, default=str)}]}
 
     path = args.get("path", "")
     if not path:
@@ -252,6 +275,9 @@ def self_test():
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
             "name": "audit_quote",
             "arguments": {"path": "data/samples/company_a.csv", "template": "old_house"}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "compare_bids_clearance",
+            "arguments": {"paths": ["data/samples/company_a.csv", "data/samples/company_b.csv", "data/samples/company_c.csv"]}}},
     ]
     for r in requests:
         proc.stdin.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -267,21 +293,28 @@ def self_test():
             results[o.get("id")] = o
         except Exception:
             log("非法协议帧: " + line[:120])
-    ok = (1 in results and 2 in results and 3 in results and 4 in results)
+    ok = (1 in results and 2 in results and 3 in results and 4 in results and 5 in results)
     tools = len((results.get(2, {}).get("result") or {}).get("tools", []))
     text = ((results.get(4, {}).get("result") or {}).get("content") or [{}])[0].get("text", "")
+    ctext = ((results.get(5, {}).get("result") or {}).get("content") or [{}])[0].get("text", "")
     try:
         audit = json.loads(text)
     except Exception:
         audit = {}
+    try:
+        clearance = json.loads(ctext)
+    except Exception:
+        clearance = {}
     print(json.dumps({
         "handshake": 1 in results, "tools": tools,
         "fingerprint": audit.get("fingerprint"),
         "rows": audit.get("rows"), "counts": audit.get("counts"),
         "refused": audit.get("refused", False),
+        "clearance_fingerprint": clearance.get("clearance_fingerprint"),
+        "clearance_unbalanced": clearance.get("unbalanced_count"),
         "frames": len(lines), "exitcode": proc.returncode,
     }, ensure_ascii=False, indent=2))
-    return 0 if ok and tools == len(TOOLS) and audit.get("fingerprint") else 1
+    return 0 if ok and tools == len(TOOLS) and audit.get("fingerprint") and clearance.get("clearance_fingerprint") else 1
 
 
 def main():

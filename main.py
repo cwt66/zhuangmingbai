@@ -45,9 +45,31 @@ from src import version_diff as diff_mod  # noqa: E402
 from src import audit_record as AR  # noqa: E402
 from src import ledger as ledger_mod  # noqa: E402
 from src import merkle as merkle_mod  # noqa: E402
+from src import bid_clearance as clearance_mod  # noqa: E402
+import time as _time_mod  # noqa: E402
 fmt_money = pipeline.fmt_money
 
-app = FastAPI(title="装明白 · 可计算审计", version="0.5.0")
+app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.1")
+
+_METRICS_START = _time_mod.time()
+_METRICS = {"requests_total": 0, "errors_total": 0, "audit_runs": 0, "clearance_runs": 0, "latency_ms_sum": 0.0}
+
+
+@app.middleware("http")
+async def _metrics_middleware(request: Request, call_next):
+    t0 = _time_mod.perf_counter()
+    try:
+        resp = await call_next(request)
+        _METRICS["requests_total"] += 1
+        if resp.status_code >= 500:
+            _METRICS["errors_total"] += 1
+        return resp
+    except Exception:
+        _METRICS["requests_total"] += 1
+        _METRICS["errors_total"] += 1
+        raise
+    finally:
+        _METRICS["latency_ms_sum"] += (_time_mod.perf_counter() - t0) * 1000.0
 
 MAX_FILES = 4
 MIN_FILES = 2
@@ -165,7 +187,7 @@ PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
         <button class="btn ghost" type="submit" formaction="/audit.xlsx">下载 Excel（可审计工作簿）</button>
         <div class="meta">2–4 份，单份 ≤ 4MB，UTF-8 编码（可带 BOM）</div>
       </form>
-      <p style="margin-top:26px">没有单据？<a href="/demo">用三家样例跑一次</a>　·　<a href="/real">真实单据实测</a>　·　<a href="/review">解析校对台</a>　·　<a href="/ledger">可信账本</a></p>
+      <p style="margin-top:26px">没有单据？<a href="/demo">用三家样例跑一次</a>　·　<a href="/clearance/demo">多单工程清标</a>　·　<a href="/real">真实单据实测</a>　·　<a href="/review">解析校对台</a>　·　<a href="/ledger">可信账本</a></p>
     </div>
 
     <div class="card">
@@ -196,7 +218,7 @@ ERR = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 </div></body></html>"""
 
 NAV = """<div class="nav"><b>装明白 · 可计算审计</b>
-<a href="/" style="margin-left:18px">重新上传</a><a href="/demo">样例演示</a><a href="/real">真实单据</a><a href="/perceive">图片识别</a><a href="/review">解析校对</a><a href="/inquiry">问询单</a><a href="/inquiry/demo">对照问询单</a><a href="/inquiry/batch">三家对照</a><a href="/followup">落实情况</a><a href="/diff">两版对比</a><a href="/history">审计历史</a><a href="/ledger">可信账本</a>
+<a href="/" style="margin-left:18px">重新上传</a><a href="/demo">样例演示</a><a href="/clearance/demo">多单清标</a><a href="/real">真实单据</a><a href="/perceive">图片识别</a><a href="/review">解析校对</a><a href="/inquiry">问询单</a><a href="/inquiry/demo">对照问询单</a><a href="/inquiry/batch">三家对照</a><a href="/followup">落实情况</a><a href="/diff">两版对比</a><a href="/history">审计历史</a><a href="/ledger">可信账本</a><a href="/metrics?fmt=json">监控指标</a>
 <span class="right">浏览器 Ctrl/⌘+P 可另存为 PDF · <a href="/health">健康检查</a></span></div>"""
 
 
@@ -1512,6 +1534,101 @@ async def api_audit(request: Request, files: List[UploadFile] = File(default=Non
             os.rmdir(tmp)
         except OSError:
             pass
+
+
+@app.get("/metrics")
+def metrics(fmt: str = "prom"):
+    """可观测性端点：默认 Prometheus 文本格式，?fmt=json 返回 JSON 摘要。"""
+    uptime = round(_time_mod.time() - _METRICS_START, 2)
+    req_n = _METRICS["requests_total"]
+    avg_ms = round(_METRICS["latency_ms_sum"] / req_n, 2) if req_n else 0.0
+    store_ok = 1 if store_mod.get_store().health().get("status") == "ok" else 0
+    cache_ok = 1 if cache_mod.get_cache().health().get("status") == "ok" else 0
+    llm_ok = 1 if llm_mod.get_client().available() else 0
+    if fmt == "json":
+        return JSONResponse({
+            "service": "zhuangmingbai-audit",
+            "version": app.version,
+            "uptime_seconds": uptime,
+            "requests_total": req_n,
+            "errors_total": _METRICS["errors_total"],
+            "clearance_runs": _METRICS["clearance_runs"],
+            "avg_latency_ms": avg_ms,
+            "dependencies": {"db_ok": bool(store_ok), "cache_ok": bool(cache_ok), "llm_enabled": bool(llm_ok)},
+        })
+    lines = [
+        "# HELP zmb_uptime_seconds Service uptime in seconds",
+        "# TYPE zmb_uptime_seconds gauge",
+        f"zmb_uptime_seconds {uptime}",
+        "# HELP zmb_http_requests_total Total HTTP requests handled",
+        "# TYPE zmb_http_requests_total counter",
+        f"zmb_http_requests_total {req_n}",
+        "# HELP zmb_http_errors_total Total HTTP 5xx errors",
+        "# TYPE zmb_http_errors_total counter",
+        f"zmb_http_errors_total {_METRICS['errors_total']}",
+        "# HELP zmb_http_latency_avg_ms Average HTTP request latency in ms",
+        "# TYPE zmb_http_latency_avg_ms gauge",
+        f"zmb_http_latency_avg_ms {avg_ms}",
+        "# HELP zmb_clearance_runs_total Total multi-bid clearance runs",
+        "# TYPE zmb_clearance_runs_total counter",
+        f"zmb_clearance_runs_total {_METRICS['clearance_runs']}",
+        "# HELP zmb_dependency_up Dependency health (1=up, 0=degraded)",
+        "# TYPE zmb_dependency_up gauge",
+        f'zmb_dependency_up{{component="db"}} {store_ok}',
+        f'zmb_dependency_up{{component="cache"}} {cache_ok}',
+        f'zmb_dependency_up{{component="llm"}} {llm_ok}',
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/api/clearance/demo")
+def api_clearance_demo():
+    """多单工程清标对照 JSON（基于内置三单样例，零依赖确定性输出）。"""
+    _METRICS["clearance_runs"] += 1
+    paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
+    return JSONResponse(clearance_mod.clearance_from_paths(paths))
+
+
+@app.get("/clearance/demo", response_class=HTMLResponse)
+def clearance_demo():
+    """多单工程清标可视化页面（不平衡报价 / 零单价红线 / 拆项聚集度 / 可核对质量分）。"""
+    _METRICS["clearance_runs"] += 1
+    paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
+    data = clearance_mod.clearance_from_paths(paths)
+    rank_rows = "".join(
+        "<tr><td>#%d</td><td>%s</td><td>%s</td><td><b>%s</b></td><td>%.1f / 100</td><td>%s</td></tr>" % (
+            r["rank"], html_mod.escape(r["quote"]), fmt_money(r["nominal_total"]),
+            fmt_money(r["true_cost_est"]), r["quality_score"], html_mod.escape(r["open_exposure_level"]),
+        ) for r in data["ranking_by_true_cost"]
+    )
+    unbal_rows = "".join(
+        "<tr><td>%s</td><td>%s</td><td>第 %s 行</td><td>%s</td><td>%.2f</td><td>%.2f</td><td>%+.1f%%（%s）</td></tr>" % (
+            html_mod.escape(a["quote"]), html_mod.escape(a["cid"]), html_mod.escape(str(a["row"])),
+            html_mod.escape(a["item"]), a["unit_price"], a["median_price"],
+            a["deviation_pct"], html_mod.escape(a["direction"]),
+        ) for a in data["unbalanced_alerts"][:30]
+    ) or '<tr><td colspan="7">未检出偏离中位数 ≥ ±40% 的不平衡报价项</td></tr>'
+    dim_alerts = [a for q in data["quotes"].values() for a in q.get("unit_dim_alerts", [])]
+    dim_rows = "".join(
+        "<tr><td>%s</td><td>第 %s 行</td><td>%s</td><td>%s</td><td>%s → %s</td></tr>" % (
+            html_mod.escape(a["quote"]), html_mod.escape(str(a["row"])), html_mod.escape(a["item"]),
+            html_mod.escape(a["cid"]), html_mod.escape(a["expected_unit"]), html_mod.escape(a["actual_unit"]),
+        ) for a in dim_alerts
+    ) or '<tr><td colspan="5">本次三单未检出 ㎡ ↔ m 跨量纲错写（C7 红队 A3 专项守门已启用）</td></tr>'
+    body = f"""
+    <h1>多单工程清标对照（Bid Clearance v1 · C1–C7）</h1>
+    <p class="note">清标指纹：<code>{html_mod.escape(data['clearance_fingerprint'])}</code> ｜ 边界：{html_mod.escape(data['boundary'])}</p>
+    <h2>一、真实成本排序与可核对质量分</h2>
+    <table><thead><tr><th>排名</th><th>报价方</th><th>名义总价</th><th>补漏后真实成本</th><th>可核对质量分</th><th>开口敞口等级</th></tr></thead>
+    <tbody>{rank_rows}</tbody></table>
+    <h2>二、跨单不平衡报价预警（偏离中位数 ≥ ±40%，共 {data['unbalanced_count']} 项）</h2>
+    <table><thead><tr><th>报价方</th><th>工序概念</th><th>原表行</th><th>项目名称</th><th>单价</th><th>跨单中位价</th><th>偏离度</th></tr></thead>
+    <tbody>{unbal_rows}</tbody></table>
+    <h2>三、C7 单单量纲错写红线（㎡ ↔ m，共 {len(dim_alerts)} 项）</h2>
+    <table><thead><tr><th>报价方</th><th>原表行</th><th>项目名称</th><th>工序概念</th><th>默认量纲 → 实写单位</th></tr></thead>
+    <tbody>{dim_rows}</tbody></table>
+    """
+    return _sub_page(body)
 
 
 if __name__ == "__main__":

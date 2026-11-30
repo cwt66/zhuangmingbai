@@ -50,10 +50,12 @@ metadata:
 文件必须是带「项目名称 / 单位 / 数量 / 单价 / 合价」列的表格。
 照片需要先转 CSV（感知层 `file` provider 支持 CSV / XLSX / PDF 文本层）。
 
-### 第二步：跑审计
+### 第二步：跑审计（单份审计 / 多单工程清标）
 
 ```bash
 python3 scripts/audit_one.py <报价单.csv> --label "<公司或单据名>"
+# 多单工程清标对照（C1 不平衡报价 / C2 零单价 / C3 拆项 / C4 开口敞口 / C6 质量分 / C7 量纲错写）：
+python3 src/bid_clearance.py <报价1.csv> <报价2.csv> [报价3.csv]
 ```
 
 可选参数：

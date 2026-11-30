@@ -29,7 +29,7 @@ consistency and arithmetic. Low-evidence findings never enter the deduction amou
 | Low confidence | mixed into conclusions | routed to a confirmation list, never into money |
 | Reproduction | prompt + model access | 344 tests, 20-step self-check, offline bundle |
 
-The LLM is used only for understanding and expression. Judgement runs in deterministic rules.
+The LLM is used only for perception and grounded expression; adjudication is offloaded to deterministic symbolic rules (**Neuro-Symbolic Deterministic Auditing**, aligned with 2026 ACL/Vals AI findings on the 60%–70% jagged frontier of pure-LLM contract auditing). On top of the 13-rule single-quote kernel, `src/bid_clearance.py` adds multi-bid engineering clearance (**C1–C7**: unbalanced bid detection, zero/negative price checks, split-item density, open-clause exposure, true-cost ranking, auditability quality score, and `㎡ ↔ m` unit-dimension mismatch detection), exposed via `/clearance/demo`, `/metrics`, and a zero-dependency **4-tool MCP Server** (`mcp_server.py`).
 
 ## Evidence (all reproducible)
 
@@ -46,7 +46,7 @@ The LLM is used only for understanding and expression. Judgement runs in determi
 
 CodeArts CodeAgent was used across all five stages (requirements, code generation, build, fix, deploy).
 The application integrates RDS PostgreSQL, DCS Redis, ModelArts Studio MaaS and OBS with documented
-local fallbacks; ECS + Nginx hosted the public demo (7 routes returned 200 during the test window).
+local fallbacks; ECS + Nginx hosted the public demo (8 routes returned 200 during the test window).
 `/health` reports the actual backend in use — code integration is never presented as an active instance.
 
 ## Quick start
