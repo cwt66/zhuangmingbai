@@ -66,6 +66,21 @@ def _unit_dim(u):
     return ""
 
 
+def _norm_unit(u):
+    """归一计价单位，确保 C1 不平衡报价只在同单位之间比单价（避免 套 vs 米 误报）。"""
+    s = str(u or "").strip()
+    sl = s.lower()
+    if sl in AREA_UNITS or s in AREA_UNITS:
+        return "㎡"
+    if sl in LENGTH_UNITS or s in LENGTH_UNITS:
+        return "m"
+    if s in ("套", "樘"):
+        return "套"
+    if s in ("个", "只", "组", "位", "点"):
+        return "个"
+    return s or "未知"
+
+
 def _safe_float(val, default=0.0):
     try:
         if val is None or val == "":
@@ -168,12 +183,14 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                         "basis": f"标准工序 {cid} 默认量纲为 {expected_u}（{exp_dim}），该行误写为 {unit}（{got_dim}），存在数量级偏差风险",
                     })
                 if unit_price > 0:
-                    concept_unit_prices[cid].append({
+                    nu = _norm_unit(unit)
+                    concept_unit_prices[(cid, nu)].append({
                         "quote": qname,
                         "row": row_no,
                         "name": name,
                         "unit_price": round(unit_price, 2),
                         "unit": unit,
+                        "norm_unit": nu,
                     })
 
             # 单位规范性（非空且不把面积/长度类粗暴写成“项”）
@@ -247,7 +264,10 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
         ar = audit_result.get(qname, {}) if isinstance(audit_result, dict) else {}
         nominal_total = _safe_float(ar.get("total"), round(total_amount, 2))
         missing_est = _safe_float(ar.get("missing_cost"), 0.0)
-        dup_est = _safe_float(ar.get("dup_cost"), 0.0)
+        dup_est = _safe_float(
+            ar.get("duplicate_cut") if ar.get("duplicate_cut") is not None else ar.get("dup_cost"),
+            0.0,
+        )
         true_cost = _safe_float(ar.get("effective"), round(nominal_total + missing_est - dup_est, 2))
 
         exposure_level = "high" if open_ratio >= 0.20 else ("medium" if open_ratio >= 0.10 else "low")
@@ -274,9 +294,9 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
             "open_clause_rows": open_clause_rows,
         }
 
-    # 2. C1 跨单不平衡报价预警（同一概念在 >= 2 家出现，按中位数计算偏离度）
+    # 2. C1 跨单不平衡报价预警（同一概念 + 同一归一单位在 >= 2 家出现，按中位数计算偏离度）
     unbalanced_alerts = []
-    for cid, entries in sorted(concept_unit_prices.items()):
+    for (cid, norm_u), entries in sorted(concept_unit_prices.items()):
         unique_quotes = {e["quote"] for e in entries}
         if len(unique_quotes) < 2:
             continue
@@ -295,11 +315,12 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                     "row": e["row"],
                     "item": e["name"],
                     "unit": e["unit"],
+                    "norm_unit": norm_u,
                     "unit_price": e["unit_price"],
                     "median_price": round(med, 2),
                     "deviation_pct": round(dev * 100.0, 1),
                     "direction": direction,
-                    "basis": f"同工序跨单中位单价 {med:.2f}，该项偏离 {dev*100:+.1f}%（阈值 ±{int(UNBALANCED_RATIO*100)}%）",
+                    "basis": f"同工序同单位({norm_u})跨单中位单价 {med:.2f}，该项偏离 {dev*100:+.1f}%（阈值 ±{int(UNBALANCED_RATIO*100)}%）",
                 })
 
     # 3. C5 真实成本排序 & 低价反超识别
@@ -391,7 +412,13 @@ def self_test():
     checks.append(("clean_zero_split_clusters", clean["quotes"]["C1"]["split_cluster_count"] == 0))
     checks.append(("clean_zero_unit_dim_alerts", clean["quotes"]["C1"]["unit_dim_mismatch_count"] == 0))
 
-    # 3. 确定性指纹：同输入跑两次必须逐字节一致
+    # 3. 负向对照：跨单位（套 vs 米）不得误报为不平衡报价
+    q_u1 = {"name": "U1", "items": [{"row": 1, "name": "门套", "unit": "套", "qty": 3, "unit_price": 1800, "amount": 5400}]}
+    q_u2 = {"name": "U2", "items": [{"row": 1, "name": "门套", "unit": "m", "qty": 15, "unit_price": 130, "amount": 1950}]}
+    cross_unit = analyze_clearance([q_u1, q_u2], audit_result={}, onto=onto)
+    checks.append(("cross_unit_no_false_unbalanced", cross_unit["unbalanced_count"] == 0))
+
+    # 4. 确定性指纹：同输入跑两次必须逐字节一致
     res2 = analyze_clearance([q_a, q_b], audit_result={}, onto=onto)
     checks.append(("deterministic_fingerprint", res["clearance_fingerprint"] == res2["clearance_fingerprint"]))
 
