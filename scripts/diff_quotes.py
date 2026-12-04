@@ -16,6 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import pipeline as P  # noqa: E402
+from bid_clearance import load_structured_quote  # noqa: E402
 import version_diff as V  # noqa: E402
 
 
@@ -30,8 +31,11 @@ def main():
     a = ap.parse_args()
 
     onto = P.Ontology(os.path.join(ROOT, "data", "ontology_v0.json"))
-    q1 = P.build_line_index(P.load_quote(a.v1, a.label1), onto)
-    q2 = P.build_line_index(P.load_quote(a.v2, a.label2), onto)
+    try:
+        q1 = load_structured_quote(a.v1, a.label1, onto)
+        q2 = load_structured_quote(a.v2, a.label2, onto)
+    except (ValueError, OSError) as e:
+        ap.error(str(e))
     d = V.diff(q1, q2)
 
     md = V.to_markdown(d)
@@ -47,7 +51,7 @@ def main():
 
     s = d["summary"]
     if abs(s["unexplained"]) >= 0.01:
-        print("[WARN] 差额未对上账：%s 元，请检查是否有未配对行" % s["unexplained"], file=sys.stderr)
+        print("[WARN] 对账余差 %.2f 元，请核对两版明细合计和金额舍入。" % s["unexplained"], file=sys.stderr)
         return 1
     return 0
 

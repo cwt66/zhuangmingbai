@@ -8,8 +8,7 @@
 也可能只是删了一行重复计价、其余一字未动。
 
 这个模块把「问询单」当成施工里的 **punch list（整改清单）**：
-每条问询是一个待关闭项，新版报价是对方的"整改回执"，
-判定只有两种——**已落实 / 未落实**，每条都给出可回原表核对的位置。
+每条问询可判为已落实、未落实或待人工确认。可以自动判定的条目给出原表依据。
 
 ## 三条纪律
 
@@ -20,6 +19,7 @@
 3. **单独列出「新增问题」**：对方补了 A 却顺手加了 B，只报「落实率 80%」会掩盖 B。
    这一条学 reviewdog 的 `filter-mode=added`——只关心这次改动新引入的东西。
 """
+import math
 from collections import defaultdict
 
 try:  # 支持 `from src import followup` 与 sys.path 里直接 `import followup`
@@ -27,7 +27,9 @@ try:  # 支持 `from src import followup` 与 sys.path 里直接 `import followu
 except ImportError:  # pragma: no cover
     import pipeline
 
-STATUS_CN = {"resolved": "已落实", "open": "未落实", "unknown": "无法自动核对"}
+STATUS_CN = {"resolved": "已落实", "open": "未落实", "unknown": "待人工确认"}
+PROVISIONAL = ("暂定", "暂估", "待定", "按实结算", "按实际", "据实", "多退少补", "另计", "另收",
+               "以实际为准", "按现场", "实测", "另算", "不含", "不包括")
 
 
 def _rows_by_cid(quote):
@@ -38,13 +40,11 @@ def _rows_by_cid(quote):
     return out
 
 
-def _quote_text(quote):
-    parts = []
-    for r in (quote.get("rows") or []):
-        parts.append(str(r.get("name") or ""))
-        parts.append(str(r.get("spec") or ""))
-        parts.append(str(r.get("note") or ""))
-    return " ".join(parts)
+def _line_identity(row):
+    # 单价和行号可以变。名称、规格或计价单位变化时需要人工确认是否仍为同一行。
+    return (str(row.get("name") or "").strip(),
+            " ".join(str(row.get("spec") or "").split()),
+            pipeline.norm_unit(row.get("unit")))
 
 
 def _money(x):
@@ -58,11 +58,48 @@ def _lines_of(rows):
     return "、".join(str(r.get("no")) for r in rows)
 
 
-def _judge(item, rows, text, after_res):
+def _arithmetic(item, before_rows, after_rows):
+    source = str(item.get("line") or "")
+    if not source or "…" in source:
+        return "unknown", "原版算术警示的明细序号不完整，请逐行复核"
+    line_ids = source.split(",")
+    originals = [r for r in before_rows if str(r.get("no")) in line_ids]
+    if len(originals) != len(line_ids) or len({str(r.get("no")) for r in originals}) != len(line_ids):
+        return "unknown", "原版序号 %s 缺失或重复，请确认对应明细" % source
+
+    before_keys = [_line_identity(r) for r in before_rows]
+    after_index = defaultdict(list)
+    for row in after_rows:
+        after_index[_line_identity(row)].append(row)
+    matched, uncertain, differences = [], [], []
+    for original in originals:
+        key = _line_identity(original)
+        options = after_index.get(key) or []
+        if not all((key[0], key[2])) or before_keys.count(key) != 1 or len(options) != 1:
+            uncertain.append(original)
+            continue
+        row = options[0]
+        delta = pipeline.line_arithmetic_difference(row)
+        if delta is None or not math.isfinite(delta) or row["amount"] <= 0:
+            uncertain.append(original)
+            continue
+        matched.append(row)
+        if abs(delta) > 1:
+            differences.append("新版序号 %s 相差 %s 元" % (row.get("no"), _money(delta)))
+    origin = "原版序号 %s" % _lines_of(originals)
+    if differences:
+        return "open", "%s；%s" % (origin, "，".join(differences))
+    if uncertain:
+        return "unknown", "%s；序号 %s 的对应明细缺失、不唯一或金额不完整" % (
+            origin, _lines_of(uncertain))
+    return "resolved", "%s → 新版序号 %s；数量 × 单价与合价的差额在 1 元内" % (
+        origin, _lines_of(matched))
+
+
+def _judge(item, rows, before_rows, after_rows, after_res):
     """返回 (status, evidence)。每一支都必须能说清「凭哪一行判的」。"""
     kind = item.get("kind")
     cid = item.get("cid")
-    risks = after_res.get("risks") or []
     recon = after_res.get("recon") or {}
 
     if kind == "missing":
@@ -70,52 +107,68 @@ def _judge(item, rows, text, after_res):
         if not rs:
             # 宁可漏判也不替对方说「补过了」：概念对不上时交给人工
             return "open", "新版未找到同一概念（%s）的条目；若对方换了写法，请人工核对" % (cid or "—")
-        amt = sum(float(r.get("amount") or 0) for r in rs)
-        if amt > 0:
-            return "resolved", "新版第 %s 行已单列，金额 %s 元" % (_lines_of(rs), _money(amt))
-        return "open", "新版第 %s 行有该项目但金额为 0" % _lines_of(rs)
+        positive = [r for r in rs if r["amount"] > 0 and r.get("align_conf", 0) >= 0.90
+                    and not any(p in pipeline._row_text(r) for p in PROVISIONAL)]
+        if positive and not any(m.get("cid") == cid for m in after_res.get("missing", [])):
+            amt = sum(r["amount"] for r in positive)
+            return "resolved", "新版序号 %s 已单列，金额 %s 元" % (_lines_of(positive), _money(amt))
+        return "unknown", "新版序号 %s 的同类明细存在金额、范围或工序识别待确认项" % _lines_of(rs)
 
     if kind == "duplicate":
         if not cid:
             return "unknown", "该重复项没有概念锚点，无法机读比对"
         # 用引擎在新版上的结论，而不是数行数：同一概念可能合法拆成多行（分部位）
         left = [d for d in (after_res.get("duplicates") or []) if d.get("cid") == cid]
-        if not left:
-            return "resolved", "新版该项已不再判为重复计价"
-        return "open", "新版仍判为重复（第 %s 行）" % "、".join(
-            str(x) for x in (left[0].get("lines") or []))
+        if left:
+            return "open", "新版仍判为重复（序号 %s）" % "、".join(
+                str(x) for x in (left[0].get("lines") or []))
+        retained = rows.get(cid) or []
+        if len(retained) != 1 or retained[0].get("align_conf", 0) < 0.90 or retained[0]["amount"] <= 0:
+            return "unknown", "新版未找到唯一、明确计价的同一工序，请手工确认合并范围"
+        return "resolved", "新版保留一行明确计价的同工序明细（序号 %s）" % _lines_of(retained)
 
     if kind == "arithmetic":
-        line = str(item.get("line"))
-        left = [x for x in risks
-                if x.get("rule") == "R8_arithmetic" and str(x.get("line")) == line]
-        if not left:
-            return "resolved", "新版第 %s 行已无算术差异" % line
-        amt = left[0].get("amount")
-        if amt is None:
-            return "open", "新版第 %s 行合价仍与「数量×单价」不符（差额未量化）" % line
-        return "open", "新版第 %s 行仍差 %s 元" % (line, _money(amt))
+        return _arithmetic(item, before_rows, after_rows)
 
     if kind == "recon":
-        if recon.get("ok") or recon.get("diff") is None:
-            return "resolved", "新版明细与印刷合计已对上"
-        return "open", "新版合计仍差 %s 元" % _money(recon.get("diff"))
+        grand = recon.get("grand")
+        delta = recon.get("diff")
+        if not grand or delta is None or recon.get("discount_ambiguous"):
+            return "unknown", "新版缺少可核对的印刷合计，或减项口径仍待确认"
+        source = f"新版合计序号 {grand.get('no') or '—'}，与计算值相差 {_money(delta)} 元"
+        if recon.get("ok") is True:
+            return "resolved", source + "，在对账容差内"
+        return "open", source
 
     if kind == "unit":
         rs = rows.get(cid) or []
-        if not rs:
-            return "resolved", "新版已无该项"
-        dims = {pipeline.unit_dim(r.get("unit")) for r in rs} - {None, "item"}
-        if len(dims) <= 1:
-            return "resolved", "新版已统一为%s（第 %s 行）" % (
-                "/".join(sorted(dims)) or "单一量纲", _lines_of(rs))
-        return "open", "新版仍同时存在 %s（第 %s 行）" % ("/".join(sorted(dims)), _lines_of(rs))
+        dims = {pipeline.unit_dim(r.get("unit")) for r in rs}
+        known = dims - {None, "item"}
+        target = set(item.get("target_dims") or [])
+        previous_count = sum(r.get("cid") == cid for r in before_rows)
+        if len(known) > 1:
+            return "open", "新版序号 %s 仍混用 %s" % (_lines_of(rs), " / ".join(sorted(known)))
+        if (not known or dims != known or len(rs) < previous_count
+                or any(r.get("align_conf", 0) < 0.90 for r in rs)):
+            return "unknown", "新版同类明细缺失、减少或计量口径不清，请确认改动范围"
+        if item.get("cross_quote") and len(target) != 1:
+            return "unknown", "其他报价的参照量纲不唯一，需要人工确认折算关系"
+        if target and known != target:
+            return "open", "新版序号 %s 的单位仍与约定的比对口径不同" % _lines_of(rs)
+        return "resolved", "新版序号 %s 已统一为 %s" % (
+            _lines_of(rs), " / ".join(dict.fromkeys(r["unit"] for r in rs)))
 
     if kind == "obligation":
-        left = [p for p in (item.get("patterns") or []) if p and p in text]
-        if not left:
-            return "resolved", "新版原文已不再出现「%s」" % "、".join(item.get("patterns") or [])
-        return "open", "新版仍出现「%s」" % "、".join(left)
+        category = item.get("obligation_id")
+        patterns = item.get("patterns") or []
+        current = next((x for x in after_res.get("obligations", []) if category and x.get("id") == category), None)
+        if current:
+            return "open", "新版序号 %s 仍写有「%s」" % (
+                "、".join(map(str, current.get("lines") or [])), "、".join(current.get("patterns") or []))
+        hits = [r for r in after_rows if any(p in pipeline._row_text(r) for p in patterns if p)]
+        if hits:
+            return "open", "新版序号 %s 仍有原问询措辞" % _lines_of(hits)
+        return "unknown", "原措辞已变更，请核对新版是否书面明确了结算范围、上限或责任"
 
     return "unknown", "该条目没有可机读的锚点（旧版问询单），请人工核对"
 
@@ -168,12 +221,13 @@ def check(inq, after_quote, after_res, before_res=None):
     before_res：旧版 audit 结果；给了它才能报「新增问题」
     """
     rows = _rows_by_cid(after_quote)
-    text = _quote_text(after_quote)
+    after_rows = after_quote.get("rows") or []
+    before_rows = ((before_res or {}).get("quote") or {}).get("rows") or []
 
     items, counts = [], {"resolved": 0, "open": 0, "unknown": 0}
     for sec in inq["sections"]:
         for it in sec["items"]:
-            status, ev = _judge(it, rows, text, after_res)
+            status, ev = _judge(it, rows, before_rows, after_rows, after_res)
             counts[status] = counts.get(status, 0) + 1
             items.append({"no": len(items) + 1, "section": sec["title"],
                           "subject": it["subject"], "kind": it.get("kind") or "unknown",
@@ -185,6 +239,7 @@ def check(inq, after_quote, after_res, before_res=None):
     return {
         "meta": {
             "before_label": inq["meta"].get("quote_label"),
+            "quote_reference": inq["meta"].get("quote_reference"),
             "after_label": after_quote.get("label"),
             "before_total": before_total,
             "after_total": after_total,
@@ -200,7 +255,8 @@ def check(inq, after_quote, after_res, before_res=None):
             "rate": round(counts["resolved"] / judged, 3) if judged else None,
         },
         "new_findings": _new_findings(before_res, after_res),
-        "limits": "只核对「问的事实在新版里有没有变化」，不评价答复是否合理、也不判断价格高低。",
+        "new_findings_checked": before_res is not None,
+        "limits": "落实率只统计可自动核对的事项。工序缺失、明细无法唯一配对或条款仅改字时，需要人工核对。",
     }
 
 
@@ -211,8 +267,9 @@ def to_markdown(r):
          "> 旧版：%s｜%s 元；新版：%s｜%s 元；差额 **%s** 元" % (
              m["before_label"] or "—", _money(m["before_total"]),
              m["after_label"] or "—", _money(m["after_total"]),
-             ("%+d" % m["delta"]) if isinstance(m["delta"], (int, float)) else "—"),
-         "", "共 %d 条问询：**已落实 %d / 未落实 %d / 无法自动核对 %d**，落实率 %s。" % (
+             f'{m["delta"]:+,.2f}' if m["delta"] is not None else "—"),
+         "> 原版核对编号 %s" % (m.get("quote_reference") or "—"),
+         "", "共 %d 条问询：**已落实 %d / 未落实 %d / 待人工确认 %d**，落实率 %s。" % (
              s["total"], s["resolved"], s["open"], s["unknown"], rate), "",
          "| # | 问询条目 | 状态 | 依据 |", "|---:|---|---|---|"]
     for it in r["items"]:
@@ -226,7 +283,7 @@ def to_markdown(r):
             L.append("- **%s**：%s" % (x["subject"], x["detail"]))
         L.append("")
     else:
-        L.append("新版没有引入新的漏项 / 重复 / 口径问题。")
+        L.append("本次规则未识别到新增问题。" if r["new_findings_checked"] else "缺少原版审计，尚未检查新增问题。")
         L.append("")
     L.append("---")
     L.append("")
@@ -303,7 +360,8 @@ footer{margin-top:34px;border-top:1px solid var(--hair);padding-top:12px;color:v
  border-bottom:2px solid var(--ikb)}}
 """
     parts = [
-        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
+        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
         "<title>问询落实情况核对 · %s → %s</title><style>%s</style></head><body>" % (
             _esc(m["before_label"]), _esc(m["after_label"]), css),
         '<div class="masthead"><div class="brand">装明白 · 问询落实核对</div>'
@@ -313,12 +371,13 @@ footer{margin-top:34px;border-top:1px solid var(--hair);padding-top:12px;color:v
         '<div class="sub">旧版 %s（%s 元）→ 新版 %s（%s 元）</div>' % (
             _esc(m["before_label"]), _money(m["before_total"]),
             _esc(m["after_label"]), _money(m["after_total"])),
+        '<div class="sub">原版核对编号 <code>%s</code></div>' % _esc(m.get("quote_reference") or "—"),
         '<div class="chips">',
         '<div class="chip"><div class="n">%d</div><div class="t">问询条目</div></div>' % s["total"],
         '<div class="chip"><div class="n">%d</div><div class="t">已落实</div></div>' % s["resolved"],
         '<div class="chip"><div class="n">%d</div><div class="t">未落实</div></div>' % s["open"],
-        '<div class="chip"><div class="n">%d</div><div class="t">无法自动核对</div></div>' % s["unknown"],
-        '<div class="chip rate"><div class="n">%s</div><div class="t">落实率</div></div>' % rate,
+        '<div class="chip"><div class="n">%d</div><div class="t">待人工确认</div></div>' % s["unknown"],
+        '<div class="chip rate"><div class="n">%s</div><div class="t">落实率（可自动核对）</div></div>' % rate,
         "</div>",
         '<p class="lead">%s——但总价变化不等于问的问题解决了，要看下面这一列。</p>'
         % _delta_phrase(delta),
@@ -338,8 +397,8 @@ footer{margin-top:34px;border-top:1px solid var(--hair);padding-top:12px;color:v
             parts.append("<li><b>%s</b>：%s</li>" % (_esc(x["subject"]), _esc(x["detail"])))
         parts.append("</ul>")
     else:
-        parts.append("<h2>新版新增的问题</h2>"
-                     '<p class="ev">无。新版没有引入新的漏项 / 重复 / 口径问题。</p>')
+        message = "本次规则未识别到新增问题。" if r["new_findings_checked"] else "缺少原版审计，尚未检查新增问题。"
+        parts.append(f'<h2>新版新增的问题</h2><p class="ev">{message}</p>')
     parts.append('<div class="note">%s</div>' % _esc(r["limits"]))
     parts.append("<footer>本页由装明白按两版报价原文生成；每条状态都可回到新版的对应行号核对。"
                  "落实不等于质量合格——它只说明「问到的那件事，原文变了没有」。</footer>")
@@ -358,7 +417,8 @@ def _q(label, total, rows):
 
 def _row(no, name, cid, unit="m2", amount=100.0, spec=""):
     return {"no": str(no), "name": name, "spec": spec, "note": "",
-            "unit": unit, "qty": 1.0, "price": amount, "amount": amount, "cid": cid}
+            "unit": unit, "qty": 1.0, "price": amount, "amount": amount, "cid": cid,
+            "align_conf": 0.98}
 
 
 def _inq(items):
@@ -384,7 +444,7 @@ def self_test():
                             "evidence": {"basis": ""}}],
             "risks": [{"rule": "R8_arithmetic", "line": "3", "amount": 5,
                        "cid": "c3", "evidence": {"basis": ""}}],
-            "recon": {"diff": 5, "detail_sum": 1, "fee_sum": 1, "grand": {"amount": 2}},
+            "recon": {"ok": False, "diff": 5, "detail_sum": 1, "fee_sum": 1, "grand": {"amount": 2}},
             "obligations": [{"title": "按实结算", "confirm": "？", "patterns": ["按实结算"],
                              "amount": 100}],
             "cross_unit": [],
@@ -431,22 +491,59 @@ def self_test():
     case("m/M 大小写不算两种口径",
          len({pipeline.unit_dim("m"), pipeline.unit_dim("M")} - {None}) == 1)
 
-    # 5) 开口条款：原文删掉才算落实
+    # 5) 开口条款：只换措辞不能关掉问题
     ob = [{"no": 1, "subject": "按实结算", "kind": "obligation", "patterns": ["按实结算"]}]
     gone = _q("新版", 1, [_row(1, "水电改造", "c5", spec="按图施工")])
     still = _q("新版", 1, [_row(1, "水电改造", "c5", spec="按实结算，多退少补")])
     o1 = check(_inq(ob), gone, {"risks": [], "recon": {}})
     o2 = check(_inq(ob), still, {"risks": [], "recon": {}})
-    case("条款已删除 → 已落实", o1["items"][0]["status"] == "resolved")
+    case("条款原词已删除 → 待人工确认", o1["items"][0]["status"] == "unknown")
     case("条款仍出现 → 未落实", o2["items"][0]["status"] == "open")
 
     # 6) 算术：新版该行仍错 → 未落实
     ar = [{"no": 1, "subject": "第 3 行", "kind": "arithmetic", "line": "3"}]
-    a1 = check(_inq(ar), _q("新版", 1, []),
-               {"risks": [{"rule": "R8_arithmetic", "line": "3", "amount": 5}], "recon": {}})
-    a2 = check(_inq(ar), _q("新版", 1, []), {"risks": [], "recon": {}})
-    case("该行仍错 → 未落实", a1["items"][0]["status"] == "open")
-    case("该行已改 → 已落实", a2["items"][0]["status"] == "resolved")
+    original_row = dict(_row(3, "地面找平", "c2"), price=95.0)
+    raw_before = {"quote": _q("旧版", 100, [original_row])}
+
+    def arithmetic(rows, before=raw_before, items=ar):
+        return check(_inq(items), _q("新版", 100, rows), {"risks": []}, before_res=before)["items"][0]
+
+    moved = dict(original_row, no="12")
+    fixed = dict(moved, price=100.0)
+    case("仍有算术差额但换序号 → 未落实", arithmetic([moved])["status"] == "open")
+    corrected = arithmetic([fixed])
+    case("已改且换序号 → 以新版位置为证", corrected["status"] == "resolved" and "12" in corrected["evidence"])
+    case("仅删错行 → 待人工确认", arithmetic([])["status"] == "unknown")
+    case("序号复用但项目不同 → 待人工确认",
+         arithmetic([_row(3, "墙面找平", "c3")])["status"] == "unknown")
+    case("同名同口径多行 → 待人工确认",
+         arithmetic([fixed, dict(fixed, no="13")])["status"] == "unknown")
+    case("原版同口径多行 → 待人工确认", arithmetic(
+        [fixed], {"quote": _q("旧版", 200, [original_row, dict(original_row, no="4")])}
+    )["status"] == "unknown")
+    case("工程量或单价缺失 → 待人工确认", arithmetic([dict(fixed, qty=0)])["status"] == "unknown")
+    case("截断的聚合警示 → 待人工确认",
+         arithmetic([fixed], items=[dict(ar[0], line="3,4,5…")])["status"] == "unknown")
+
+    blank = _q("新版", 0, [])
+    case("删重复工序 → 待人工确认", check(
+        _inq(dup), blank, {"duplicates": []})["items"][0]["status"] == "unknown")
+    case("删计量工序 → 待人工确认", check(_inq(unit), blank, {})["items"][0]["status"] == "unknown")
+    clash = _inq([dict(unit[0], cross_quote=True, target_dims=["area"])])
+    case("跨单量纲仍不同 → 未落实", check(clash, uni, {})["items"][0]["status"] == "open")
+    case("量纲未知的行 → 待人工确认",
+         check(_inq(unit), _q("新版", 1, [_row(1, "踢脚线", "c4", unit="?")]), {})["items"][0]["status"] == "unknown")
+    recon_inq = _inq([{"kind": "recon", "subject": "印刷合计"}])
+    case("删印刷合计 → 待人工确认", check(
+        recon_inq, blank, {"recon": {"ok": None, "diff": None}})["items"][0]["status"] == "unknown")
+    case("确有印刷合计且已对账 → 已落实", check(
+        recon_inq, blank, {"recon": {"grand": {"no": "14"}, "ok": True, "diff": 0}})["items"][0]["status"] == "resolved")
+    case("开口条款换同类措辞 → 未落实", check(
+        _inq([dict(ob[0], obligation_id="ob_settle_actual")]), gone,
+        {"obligations": [{"id": "ob_settle_actual", "lines": ["8"], "patterns": ["以实际为准"]}]}
+    )["items"][0]["status"] == "open")
+    case("低置信工序与暂估行保留人工核对", all(check(_inq(it), _q("新版", 100, [row]), {})["items"][0]["status"]
+         == "unknown" for row in (dict(q_done["rows"][0], align_conf=0.80), dict(q_done["rows"][0], note="暂估"))))
 
     # 7) 新增问题必须单列：补了闭水试验，但多了一条漏项，不能被 100% 掩盖
     before = {"missing": [{"cid": "c1", "concept": "闭水试验"}], "duplicates": [], "risks": []}

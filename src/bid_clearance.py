@@ -7,7 +7,7 @@
 本模块在内核输出之上做「跨多单清标（Bid Clearance）」与「报价可核对质量分」分析，
 完全解耦、零修改内核指纹，覆盖工程清标 6 项高频核验：
 
-  C1 不平衡报价预警（Unbalanced Bid）：同一标准工序跨 >=2 家报价时，单价偏离中位数 >= 40%
+  C1 不平衡报价预警（Unbalanced Bid）：同工序、同单位、同文本口径跨 >=2 家报价时，单价偏离中位数 >= 40%
   C2 零/负单价红线（Zero / Negative Price）：单价 <= 0 或合价 < 0 且非明确赠送项
   C3 恶意拆项聚集度（Split-Item Density）：同一标准工序被拆成 >= 3 行分别计费
   C4 开口条款敞口占比（Open-Clause Exposure）：含「按实结算/暂定/另计」等表述的行项金额占比
@@ -23,9 +23,12 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import statistics
 import sys
+import tempfile
+import zipfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -33,7 +36,17 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-import pipeline  # noqa: E402
+try:
+    from . import perception, pipeline
+    from .doc_gate import gate
+    from .inquiry import quote_reference
+    from .money import d
+except ImportError:
+    import perception
+    import pipeline
+    from doc_gate import gate
+    from inquiry import quote_reference
+    from money import d
 
 OPEN_CLAUSE_KEYWORDS = (
     "按实结算", "按实际", "按现场", "暂定", "据实",
@@ -66,28 +79,57 @@ def _unit_dim(u):
     return ""
 
 
-def _norm_unit(u):
-    """归一计价单位，确保 C1 不平衡报价只在同单位之间比单价（避免 套 vs 米 误报）。"""
-    s = str(u or "").strip()
-    sl = s.lower()
-    if sl in AREA_UNITS or s in AREA_UNITS:
-        return "㎡"
-    if sl in LENGTH_UNITS or s in LENGTH_UNITS:
-        return "m"
-    if s in ("套", "樘"):
-        return "套"
-    if s in ("个", "只", "组", "位", "点"):
-        return "个"
-    return s or "未知"
-
-
 def _safe_float(val, default=0.0):
     try:
-        if val is None or val == "":
-            return default
-        return float(val)
+        parsed = float(val)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        raise ValueError("报价金额和工程量必须是有限数值")
+    return parsed
+
+
+def _compare_unit_prices(concepts):
+    alerts, holds = [], []
+    for cid, bidders in sorted(concepts.items()):
+        if len(bidders) < 2:
+            continue
+        comparable = defaultdict(list)
+        excluded = []
+        for entries in bidders.values():
+            if len(entries) > 1:
+                excluded.extend(dict(e, reason="同一报价方有多条同工序明细，先确认能否合并") for e in entries)
+                continue
+            entry = entries[0]
+            if entry["reason"]:
+                excluded.append(entry)
+                continue
+            # 保留标点与规格差异，例如 0.5 与 05、含料与不含料。
+            terms = tuple(" ".join(entry[key].split()) for key in ("item_terms", "spec", "note"))
+            comparable[(entry["norm_unit"], terms)].append(entry)
+
+        for (unit, _), entries in comparable.items():
+            if len(entries) < 2:
+                excluded.extend(dict(e, reason="缺少第二家同单位、同规格及备注的可比报价") for e in entries)
+                continue
+            median = statistics.median(d(e["unit_price"]) for e in entries)
+            for entry in entries:
+                price = d(entry["unit_price"])
+                if abs(price - median) < median * d(UNBALANCED_RATIO):
+                    continue
+                deviation = float((price - median) / median * 100)
+                alerts.append({
+                    "rule_id": "C1_unbalanced_bid", "cid": cid,
+                    "quote": entry["quote"], "row": entry["row"], "item": entry["item"],
+                    "unit": entry["unit"], "norm_unit": unit, "unit_price": entry["unit_price"],
+                    "median_price": float(median), "deviation_pct": round(deviation, 1),
+                    "direction": "偏高" if deviation > 0 else "偏低",
+                    "basis": f"同口径 {len(entries)} 家报价的中位单价 {median:,.3f} 元/{unit}，该行偏离 {deviation:+.1f}%",
+                    "comparison_rows": [{k: v for k, v in e.items() if k != "reason"} for e in entries],
+                })
+        if excluded:
+            holds.append({"cid": cid, "rows": excluded})
+    return alerts, holds
 
 
 def _load_engine_assets():
@@ -118,6 +160,9 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
     """
     if not quotes:
         raise ValueError("清标分析至少需要 1 份报价单")
+    labels = [q.get("label") or q.get("name") or "quote" for q in quotes]
+    if len(set(labels)) != len(labels):
+        raise ValueError("报价名称重复，请使用不同文件名区分各份报价单")
 
     if onto is None or audit_result is None:
         loaded_onto, templates, rules, coverage = _load_engine_assets()
@@ -134,11 +179,10 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
             audit_result = pipeline.audit(indexed, onto, templates, rules, coverage)
 
     # 1. 收集每份报价单的归一化行项与概念单价分布
-    concept_unit_prices = defaultdict(list)  # cid -> [(quote_name, row_no, item_name, unit_price, unit)]
+    concept_prices = defaultdict(lambda: defaultdict(list))
     per_quote_stats = {}
 
-    for q in quotes:
-        qname = q.get("label") or q.get("name") or "quote"
+    for q, qname in zip(quotes, labels):
         items = q.get("rows") or q.get("items") or []
         total_amount = 0.0
         open_clause_amount = 0.0
@@ -153,25 +197,28 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
         for idx, it in enumerate(items, start=1):
             row_no = it.get("row") or it.get("no") or idx
             name = str(it.get("name") or it.get("item") or "").strip()
-            spec = str(it.get("spec") or it.get("remark") or it.get("note") or "").strip()
+            spec = str(it.get("spec") or "").strip()
+            note = str(it.get("note") or it.get("remark") or "").strip()
             unit = str(it.get("unit") or "").strip()
             qty = _safe_float(it.get("qty"), 0.0)
             unit_price = _safe_float(it.get("unit_price") if it.get("unit_price") is not None else it.get("price"), 0.0)
             amount = _safe_float(it.get("amount"), round(qty * unit_price, 2))
             total_amount += max(amount, 0.0)
 
-            full_text = f"{name} {spec}"
+            full_text = f"{name} {spec} {note}"
+            hit_kw = [k for k in OPEN_CLAUSE_KEYWORDS if k in full_text]
+            is_gift = any(k in full_text for k in GIFT_KEYWORDS)
 
             # 本体对齐
-            match = onto.align(name)
-            cid = match[0] if isinstance(match, tuple) else (match.get("cid") if isinstance(match, dict) else match)
+            cid, align_conf, _ = onto.align(name)
             if cid:
                 aligned_count += 1
                 concept_rows[cid].append((row_no, name, unit_price, amount, unit))
                 # C7 单单量纲错写红线（㎡ ↔ m 跨量纲，补齐红队 A3 盲区）
                 expected_u = _concept_default_unit(onto, cid)
                 exp_dim, got_dim = _unit_dim(expected_u), _unit_dim(unit)
-                if exp_dim and got_dim and exp_dim != got_dim:
+                dimension_mismatch = exp_dim and got_dim and exp_dim != got_dim
+                if dimension_mismatch:
                     unit_dim_alerts.append({
                         "rule_id": "C7_unit_dimension_mismatch",
                         "quote": qname,
@@ -182,15 +229,20 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                         "actual_unit": unit,
                         "basis": f"标准工序 {cid} 默认量纲为 {expected_u}（{exp_dim}），该行误写为 {unit}（{got_dim}），存在数量级偏差风险",
                     })
-                if unit_price > 0:
-                    nu = _norm_unit(unit)
-                    concept_unit_prices[(cid, nu)].append({
-                        "quote": qname,
-                        "row": row_no,
-                        "name": name,
-                        "unit_price": round(unit_price, 2),
-                        "unit": unit,
-                        "norm_unit": nu,
+                if cid not in onto.fee_ids:
+                    reason = next((message for condition, message in (
+                        (align_conf < 0.90, "工序对齐证据不足"),
+                        (dimension_mismatch, "计价量纲与标准工序不符"),
+                        (not unit or unit in {"项", "批"}, "计价单位缺失或为整项、整批"),
+                        (unit_price <= 0 or amount <= 0 or is_gift, "缺少正价或标为赠送减免"),
+                        (bool(hit_kw), "存在待确认的结算条款"),
+                    ) if condition), "")
+                    # 报价方可能把 300×600、品牌等差异只写在项目名括号里。
+                    item_terms = " ".join(pipeline.PAREN.findall(name))
+                    concept_prices[cid][qname].append({
+                        "quote": qname, "row": row_no, "item": name,
+                        "unit_price": unit_price, "unit": unit, "norm_unit": pipeline.pricing_unit(unit) or "未知",
+                        "spec": spec, "note": note, "item_terms": item_terms, "reason": reason,
                     })
 
             # 单位规范性（非空且不把面积/长度类粗暴写成“项”）
@@ -200,7 +252,6 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                 unit_ok_count += 1
 
             # C2 零/负单价红线
-            is_gift = any(k in full_text for k in GIFT_KEYWORDS)
             if (unit_price <= 0 or amount < 0) and not is_gift and name:
                 zero_price_rows.append({
                     "rule_id": "C2_zero_or_negative_price",
@@ -213,13 +264,14 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                 })
 
             # C4 开口条款检测
-            hit_kw = [k for k in OPEN_CLAUSE_KEYWORDS if k in full_text]
             if hit_kw:
                 open_clause_amount += max(amount, 0.0)
                 open_clause_rows.append({
                     "row": row_no,
                     "item": name,
                     "keywords": hit_kw,
+                    "spec": spec,
+                    "note": note,
                     "amount": round(amount, 2),
                 })
 
@@ -236,6 +288,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                     "rule_id": "C3_split_item_density",
                     "quote": qname,
                     "cid": cid,
+                    "item": onto.by_id[cid]["n"],
                     "line_count": len(rows),
                     "rows": [r[0] for r in rows],
                     "total_amount": round(sum(r[3] for r in rows), 2),
@@ -269,6 +322,15 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
             0.0,
         )
         true_cost = _safe_float(ar.get("effective"), round(nominal_total + missing_est - dup_est, 2))
+        cost_adjustments = [
+            {"item": m["concept"], "delta": m["ref_amount"], "rows": [],
+             "references": m.get("ref_source") or [], "basis": m["evidence"]["basis"]}
+            for m in ar.get("missing", []) if m["tier"] == "auto" and m["ref_amount"]
+        ] + [
+            {"item": item["concept"], "delta": -item["amount"], "rows": item["lines"],
+             "references": [], "basis": item["evidence"]["basis"]}
+            for item in ar.get("duplicates", []) if item["tier"] == "auto" and item["amount"]
+        ]
 
         exposure_level = "high" if open_ratio >= 0.20 else ("medium" if open_ratio >= 0.10 else "low")
 
@@ -279,6 +341,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
             "missing_est": round(missing_est, 2),
             "duplicate_deduct": round(dup_est, 2),
             "true_cost_est": true_cost,
+            "cost_adjustments": cost_adjustments,
             "align_rate": round(align_rate, 4),
             "open_clause_count": len(open_clause_rows),
             "open_clause_amount": round(open_clause_amount, 2),
@@ -293,42 +356,19 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
             "unit_dim_alerts": unit_dim_alerts,
             "open_clause_rows": open_clause_rows,
         }
+        if ar.get("template_key") and ar.get("scope"):
+            per_quote_stats[qname]["quote_reference"] = quote_reference(
+                q, ar["template_key"], ar["scope"])
 
     # 2. C1 跨单不平衡报价预警（同一概念 + 同一归一单位在 >= 2 家出现，按中位数计算偏离度）
-    unbalanced_alerts = []
-    for (cid, norm_u), entries in sorted(concept_unit_prices.items()):
-        unique_quotes = {e["quote"] for e in entries}
-        if len(unique_quotes) < 2:
-            continue
-        prices = [e["unit_price"] for e in entries]
-        med = statistics.median(prices)
-        if med <= 0:
-            continue
-        for e in entries:
-            dev = (e["unit_price"] - med) / med
-            if abs(dev) >= UNBALANCED_RATIO:
-                direction = "畸高(高价抢跑)" if dev > 0 else "畸低(低价引流风险)"
-                unbalanced_alerts.append({
-                    "rule_id": "C1_unbalanced_bid",
-                    "cid": cid,
-                    "quote": e["quote"],
-                    "row": e["row"],
-                    "item": e["name"],
-                    "unit": e["unit"],
-                    "norm_unit": norm_u,
-                    "unit_price": e["unit_price"],
-                    "median_price": round(med, 2),
-                    "deviation_pct": round(dev * 100.0, 1),
-                    "direction": direction,
-                    "basis": f"同工序同单位({norm_u})跨单中位单价 {med:.2f}，该项偏离 {dev*100:+.1f}%（阈值 ±{int(UNBALANCED_RATIO*100)}%）",
-                })
+    unbalanced_alerts, comparison_holds = _compare_unit_prices(concept_prices)
 
     # 3. C5 真实成本排序 & 低价反超识别
     ranking_by_nominal = sorted(per_quote_stats.values(), key=lambda x: x["nominal_total"])
     ranking_by_true = sorted(per_quote_stats.values(), key=lambda x: x["true_cost_est"])
-    low_price_reversal = False
-    if len(ranking_by_nominal) >= 2:
-        low_price_reversal = ranking_by_nominal[0]["quote"] != ranking_by_true[0]["quote"]
+    nominal_lowest = [q for q in ranking_by_nominal if q["nominal_total"] == ranking_by_nominal[0]["nominal_total"]]
+    low_price_reversal = bool(len(nominal_lowest) == 1 and
+                              nominal_lowest[0]["true_cost_est"] > ranking_by_true[0]["true_cost_est"])
 
     payload = {
         "schema": "zmb.bid_clearance.v1",
@@ -339,6 +379,8 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                 "rank": i + 1,
                 "quote": q["quote"],
                 "nominal_total": q["nominal_total"],
+                "missing_est": q["missing_est"],
+                "duplicate_deduct": q["duplicate_deduct"],
                 "true_cost_est": q["true_cost_est"],
                 "quality_score": q["quality_score"],
                 "open_exposure_level": q["open_exposure_level"],
@@ -348,6 +390,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
         "low_price_reversal": low_price_reversal,
         "unbalanced_count": len(unbalanced_alerts),
         "unbalanced_alerts": unbalanced_alerts,
+        "comparison_holds": comparison_holds,
         "quotes": per_quote_stats,
     }
     digest = hashlib.sha256(
@@ -357,14 +400,49 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
     return payload
 
 
-def clearance_from_paths(paths, template_key="old_house", scope="full"):
+class InvalidQuoteDocument(ValueError):
+    """表格可读，但守门判定其内容不属于报价单。"""
+
+
+def load_structured_quote(path, label, onto):
+    """清标和两版复核共用同一份 CSV/XLSX 归一化及守门判据。"""
+    path = Path(path)
+    if path.suffix.lower() == ".xlsx":
+        try:
+            rows, _, _ = perception.perceive(str(path), provider="file")
+        except (perception.PerceptionError, zipfile.BadZipFile, KeyError) as e:
+            raise ValueError(f"《{label}》无法解析为 XLSX 报价单") from e
+        with tempfile.TemporaryDirectory(prefix="zmb_quote_parse_") as tmp:
+            csv_path = Path(tmp) / "quote.csv"
+            perception.write_csv(rows, csv_path)
+            quote = pipeline.load_quote(csv_path, label)
+        quote["file"] = path.name
+    elif path.suffix.lower() == ".csv":
+        quote = pipeline.load_quote(path, label)
+    else:
+        raise ValueError("报价文件须为 CSV 或 XLSX")
+    if not any(r["name"] for r in quote["rows"]):
+        raise ValueError(f"《{label}》没有可核对的报价明细")
+    for row in quote["rows"] + quote["summary_rows"]:
+        if not all(math.isfinite(row[key]) for key in ("qty", "price", "amount")):
+            raise ValueError(f"《{label}》序号 {row['no']} 的报价金额和工程量必须是有限数值")
+    ok, info = gate(quote["rows"], label)
+    if not ok:
+        raise InvalidQuoteDocument(info["message"])
+    return pipeline.build_line_index(quote, onto)
+
+
+def clearance_from_paths(paths, template_key="old_house", scope="full", *, labels=None):
     """从 CSV/XLSX 路径列表加载并运行清标分析。"""
     onto, templates, rules, coverage = _load_engine_assets()
-    quotes = []
-    for p in paths:
-        label = Path(p).stem
-        q = pipeline.build_line_index(pipeline.load_quote(str(p), label), onto)
-        quotes.append(q)
+    if template_key not in templates or scope not in ("full", "base"):
+        raise ValueError("请选择有效的户型模板及报价范围")
+    paths = [Path(path) for path in paths]
+    if labels is None:
+        labels = [path.stem for path in paths]
+    if len(set(labels)) != len(labels):
+        raise ValueError("报价名称重复，请使用不同文件名区分各份报价单")
+    quotes = [load_structured_quote(p, label, onto) for p, label in zip(paths, labels, strict=True)]
     audit_res = pipeline.audit(quotes, onto, templates, rules, coverage, template_key=template_key, scope=scope)
     return analyze_clearance(quotes, audit_result=audit_res, onto=onto)
 
@@ -378,7 +456,7 @@ def self_test():
     q_a = {
         "name": "A规范公司",
         "items": [
-            {"row": 1, "name": "墙面乳胶漆", "unit": "㎡", "qty": 100, "unit_price": 45, "amount": 4500},
+            {"row": 1, "name": "乳胶漆", "unit": "㎡", "qty": 100, "unit_price": 45, "amount": 4500},
             {"row": 2, "name": "客餐厅地砖铺贴", "unit": "㎡", "qty": 50, "unit_price": 80, "amount": 4000},
             {"row": 3, "name": "卫生间防水", "unit": "㎡", "qty": 20, "unit_price": 65, "amount": 1300},
         ],
@@ -386,7 +464,7 @@ def self_test():
     q_b = {
         "name": "B异常公司",
         "items": [
-            {"row": 1, "name": "墙面乳胶漆", "unit": "㎡", "qty": 100, "unit_price": 120, "amount": 12000},
+            {"row": 1, "name": "乳胶漆", "unit": "㎡", "qty": 100, "unit_price": 120, "amount": 12000},
             {"row": 2, "name": "客餐厅地砖铺贴", "unit": "㎡", "qty": 50, "unit_price": 0, "amount": 0},
             {"row": 3, "name": "卫生间防水施工", "unit": "㎡", "qty": 10, "unit_price": 60, "amount": 600},
             {"row": 4, "name": "卫生间防水涂刷", "unit": "㎡", "qty": 5, "unit_price": 60, "amount": 300},
@@ -418,7 +496,48 @@ def self_test():
     cross_unit = analyze_clearance([q_u1, q_u2], audit_result={}, onto=onto)
     checks.append(("cross_unit_no_false_unbalanced", cross_unit["unbalanced_count"] == 0))
 
-    # 4. 确定性指纹：同输入跑两次必须逐字节一致
+    # 4. 同价格差分别通过、暂缓，检验门槛、证据回指及一家公司只占一票。
+    def paint(bidder, price, **overrides):
+        item = {"row": bidder, "name": "乳胶漆", "unit": "㎡", "qty": 1,
+                "unit_price": price, "amount": price, "spec": "同款两遍"}
+        item.update(overrides)
+        return {"name": bidder, "items": [item]}
+
+    def compare(*bids, amounts=None):
+        return analyze_clearance(bids, audit_result=amounts or {}, onto=onto)
+
+    a, b = paint("甲", 30), paint("乙", 70, unit="m²")
+    threshold = compare(a, b)
+    checks.append(("same_scope_inclusive_40_percent", threshold["unbalanced_count"] == 2 and
+                   {a["deviation_pct"] for a in threshold["unbalanced_alerts"]} == {-40.0, 40.0}))
+    checks.append(("proof_points_to_each_bid", all(
+        [r["row"] for r in alert["comparison_rows"]] == ["甲", "乙"]
+        and alert["median_price"] == 50 for alert in threshold["unbalanced_alerts"]
+    )))
+    checks.append(("below_threshold", compare(a, paint("乙", 69.99))["unbalanced_count"] == 0))
+    for title, overrides in (
+        ("different_spec", {"spec": "仅刷一遍"}),
+        ("open_clause_in_note", {"note": "人工另计"}),
+        ("wrong_dimension", {"unit": "m"}),
+        ("missing_units", {"unit": ""}),
+        ("weak_alignment", {"name": "墙面乳胶漆"}),
+        ("spec_in_name", {"name": "乳胶漆（另一品牌）"}),
+    ):
+        held = compare(a, paint("乙", 70, **overrides))
+        checks.append((title, held["unbalanced_count"] == 0 and bool(held["comparison_holds"])))
+    note = compare(a, paint("乙", 70, note="人工另计"))
+    checks.append(("preserves_spec_and_note", note["quotes"]["乙"]["open_clause_count"] == 1 and
+                   note["quotes"]["乙"]["open_clause_rows"][0]["spec"] == "同款两遍"))
+    split = {"name": "丙", "items": [dict(paint("丙", 120)["items"][0], row=i) for i in range(1, 6)]}
+    split_run = compare(a, b, split)
+    checks.append(("split_bid_cannot_move_median", split_run["unbalanced_alerts"] == threshold["unbalanced_alerts"]))
+    checks.append(("split_bid_not_weighted", len(split_run["comparison_holds"][0]["rows"]) == 5))
+    tied = compare(a, b, amounts={"甲": {"total": 30, "effective": 70}, "乙": {"total": 30, "effective": 60}})
+    checks.append(("nominal_tie_is_not_reversal", not tied["low_price_reversal"]))
+    reversal = compare(a, b, amounts={"甲": {"total": 30, "effective": 80}, "乙": {"total": 70, "effective": 70}})
+    checks.append(("real_reversal", reversal["low_price_reversal"]))
+
+    # 5. 确定性指纹：同输入跑两次必须逐字节一致
     res2 = analyze_clearance([q_a, q_b], audit_result={}, onto=onto)
     checks.append(("deterministic_fingerprint", res["clearance_fingerprint"] == res2["clearance_fingerprint"]))
 

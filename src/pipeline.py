@@ -657,20 +657,27 @@ def find_unit_anomaly(quote, onto, rule):
     return out
 
 
+def line_arithmetic_difference(row):
+    """返回可计算行的合价差额。只有可比较的数字才进入单行算术判定。"""
+    if row["qty"] > 0 and row["price"] > 0:
+        return round(row["amount"] - row["qty"] * row["price"], 2)
+    return None
+
+
 def find_arithmetic(quote, rule):
     out = []
     for r in quote["rows"]:
-        if r["qty"] > 0 and r["price"] > 0:
-            diff = round(r["amount"] - r["qty"] * r["price"], 2)
-            if abs(diff) > 1:
-                c = confidence(rule["strength"], 0.95, r["align_conf"] or 0.9, False)
-                base = r["qty"] * r["price"]
-                out.append({"cid": r["cid"], "concept": r["name"], "line": r["no"],
-                            "issue": f"合价与数量×单价不一致（差 {diff:+.0f} 元）",
-                            "rule": rule["id"], "confidence": c, "tier": tier(c),
-                            "ratio": round(r["amount"] / base, 3) if base else None,
-                            "evidence": {"basis": "报价单算术一致性",
-                                         "formula": f"{r['qty']}×{r['price']}={r['qty']*r['price']:.0f}，单列 {r['amount']:.0f}"}})
+        diff = line_arithmetic_difference(r)
+        if diff is None or not abs(diff) > 1:
+            continue
+        c = confidence(rule["strength"], 0.95, r["align_conf"] or 0.9, False)
+        base = r["qty"] * r["price"]
+        out.append({"cid": r["cid"], "concept": r["name"], "line": r["no"],
+                    "issue": f"合价与数量×单价不一致（差 {diff:+.0f} 元）",
+                    "rule": rule["id"], "confidence": c, "tier": tier(c),
+                    "ratio": round(r["amount"] / base, 3) if base else None,
+                    "evidence": {"basis": "报价单算术一致性",
+                                 "formula": f"{r['qty']}×{r['price']}={r['qty']*r['price']:.0f}，单列 {r['amount']:.0f}"}})
     return out
 
 
@@ -847,6 +854,16 @@ UNIT_DIM = {
 def norm_unit(unit):
     """把单位写法压成可比较的键：去空格、全角转半角、平方符号统一。"""
     return (unit or "").strip().replace(" ", "").replace("²", "2").lower()
+
+
+def pricing_unit(unit):
+    """收敛等值单位写法。不同计价单位保留原键，不按量纲做换算。"""
+    key = norm_unit(unit)
+    if key in {"㎡", "m2", "平米", "平方米", "平方"}:
+        return "㎡"
+    if key in {"m", "米", "延米", "延长米"}:
+        return "m"
+    return key
 
 
 def unit_dim(unit):

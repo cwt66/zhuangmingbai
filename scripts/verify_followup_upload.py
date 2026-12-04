@@ -11,6 +11,7 @@ FastAPI 的上传处理。而「返回 400」不等于「正确拒绝」——�
 """
 import argparse
 import asyncio
+import csv
 import io
 import json
 import os
@@ -34,6 +35,16 @@ def _h2(body):
 
 def _body(resp):
     return resp.body.decode("utf-8")
+
+
+def _book(data):
+    from src.xlsx import write_xlsx
+
+    rows = list(csv.reader(io.StringIO(data.decode("utf-8-sig"))))
+    output = io.BytesIO()
+    write_xlsx(output, [("说明", [["样例说明"]], [20]),
+                        ("报价明细", rows, [15] * len(rows[0]))])
+    return output.getvalue()
 
 
 def self_test():
@@ -67,6 +78,13 @@ def self_test():
             ups = [_up(n, d) for n, d in files]
             r = await main.followup_upload(files=ups, template_key=tk)
             out.append((tag, r, want_code, want_title))
+        out.append(("错误的核对编号", await main.followup_upload(
+            files=[_up("旧.csv", before), _up("新.csv", after)], reference="deadbeefdeadbeef"),
+            400, "原版核对编号不符"))
+        out.append(("无效报价范围", await main.followup_upload(
+            files=[_up("旧.csv", before), _up("新.csv", after)], scope="bad"), 400, "报价范围不合法"))
+        out.append(("损坏的 Excel", await main.followup_upload(
+            files=[_up("旧.csv", before), _up("新.xlsx", b"broken")]), 400, "报价单无法解析"))
         return out
 
     results = []
@@ -90,6 +108,49 @@ def self_test():
     results.append({"name": "演示页含上传入口",
                     "status": "pass" if ok else "fail",
                     "detail": "status=%s" % g.status_code})
+
+    def expect(name, ok):
+        results.append({"name": name, "status": "pass" if ok else "fail", "detail": ""})
+
+    async def workflow():
+        prepared = await main.followup_request_submit(files=[_up("原版.xlsx", _book(before))], scope="base")
+        link = re.search(r"/followup\?template_key=old_house&amp;scope=base&amp;reference=([0-9a-f]{16})",
+                         _body(prepared))
+        expect("原版 Excel 可生成带范围和编号的问询单", prepared.status_code == 200 and bool(link))
+        reference = link[1] if link else "invalid"
+        reply = await main.followup_upload(
+            files=[_up("原版另存.csv", before), _up("新版.xlsx", _book(after))],
+            scope="base", reference=reference)
+        expect("CSV 原版和 XLSX 新版可用同一编号核对",
+               reply.status_code == 200 and "落实率" in _body(reply) and reference in _body(reply))
+        again = await main.followup_upload(
+            files=[_up("原版.csv", before), _up("新版.csv", after)], scope="full", reference=reference)
+        expect("相同原版换核对范围须重建问询单", again.status_code == 400 and "编号不符" in _body(again))
+        expect("上传结果响应不缓存", all(r.headers.get("Cache-Control") == "no-store" for r in (prepared, reply)))
+        view = main.followup_page(scope="base", reference=reference)
+        expect("待核对页预填编号并只展示当前上传表单",
+               reference in _body(view) and "模拟新版" not in _body(view))
+
+        data = os.path.join(main.pipeline.DATA, "samples")
+        files = [os.path.join(data, name) for name in ("company_a.csv", "company_b.csv")]
+        clearance = main.clearance_mod.clearance_from_paths(files, scope="base")
+        company_ref = clearance["quotes"]["company_b"]["quote_reference"]
+        rank_page = main._render_clearance_html(clearance, scope="base")
+        expect("清标报告为各报价方保留核对编号",
+               company_ref != clearance["quotes"]["company_a"]["quote_reference"]
+               and f"scope=base&amp;reference={company_ref}" in rank_page)
+        with open(files[0], "rb") as f:
+            wrong_bid = await main.followup_request_submit(
+                files=[_up("甲.csv", f.read())], reference=company_ref, scope="base")
+        with open(files[1], "rb") as f:
+            right_bid = await main.followup_request_submit(
+                files=[_up("乙.csv", f.read())], reference=company_ref, scope="base")
+        expect("选择乙方后误传甲方报价时停止生成问询单",
+               wrong_bid.status_code == 400 and "原版核对编号不符" in _body(wrong_bid))
+        expect("清标选中的原版可生成绑定编号的问询单",
+               right_bid.status_code == 200 and company_ref in _body(right_bid))
+
+    asyncio.run(workflow())
 
     failed = [x for x in results if x["status"] != "pass"]
     return {"self_test": "PASS" if not failed else "FAIL",

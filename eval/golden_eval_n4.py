@@ -4,7 +4,8 @@
 定位
 ----
 - `eval/golden_eval.py` 锁定历史 n=2 基线（feitai + guijiao124），供主张台账与门禁复算；
-- 本脚本在纳入双人盲标完成的 sh_zhuoguan 与 huaxibeian 后，给出 n=4 的完整精确率/召回率与 Wilson 95%CI。
+- 扩展纳入 sh_zhuoguan 与 huaxibeian 的单人初标，汇总 2 份双人标注及 2 份单人初标的结果，
+  输出精确率、召回率与 Wilson 95% CI。标注状态与分歧见 kappa_report_20261129.md。
 
 用法：
     python3 eval/golden_eval_n4.py

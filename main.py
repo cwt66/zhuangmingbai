@@ -17,9 +17,11 @@ import os
 import sys
 import tempfile
 import zipfile
-from typing import List
+from functools import partial
+from typing import Annotated, List
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -961,24 +963,6 @@ def inquiry_demo():
     return HTMLResponse(html)
 
 
-FOLLOWUP_FORM = """<form method="post" action="/followup" enctype="multipart/form-data"
- style="margin:16px 0 18px;padding:16px 18px;border:1px solid #E4E2DC;background:#fff">
-<div style="font-size:13px;font-weight:600;margin-bottom:4px">核对你自己手上的两版</div>
-<div style="font-size:12px;color:#8A877F;margin-bottom:10px">
-第 1 份是原版、第 2 份是对方回的新版（CSV / XLSX）。只核同一项目、同一计价口径的两版，
-不做跨公司比价。下方默认是仓库内的演示结果，上传后会替换成你的两版。</div>
-<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px">
-<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px;margin-left:8px">
-<label style="font-size:12px;margin-left:10px">模板
-<select name="template_key" style="font-size:12px">
-<option value="old_house">老房翻新（39 项）</option>
-<option value="new_house">新房毛坯（28 项）</option>
-</select></label>
-<button type="submit" style="margin-left:10px;padding:6px 16px;background:#002FA7;color:#fff;
- border:0;border-radius:2px;font-size:13px;cursor:pointer">核对</button>
-</form>"""
-
-
 @app.get("/inquiry/batch", response_class=HTMLResponse)
 def inquiry_batch():
     """三家对照：同一批报价里，谁缺了什么、谁重复、谁口径不同。
@@ -999,94 +983,205 @@ def inquiry_batch():
     return HTMLResponse(batch_mod.to_html(data))
 
 
-@app.get("/followup", response_class=HTMLResponse)
-def followup_page():
-    """对方回了新版：逐条核对问询单里的问题到底改了没有。
+def _followup_form(template_key, scope, *, original_only=False, reference=""):
+    action = "/followup/request" if original_only else "/followup"
+    revised = "" if original_only else (
+        '<label>新版报价单<input type="file" name="files" accept=".csv,.xlsx" required></label>')
+    escaped_ref = html_mod.escape(reference, quote=True)
+    if original_only:
+        reference_field = f'<input type="hidden" name="reference" value="{escaped_ref}">' if reference else ""
+    else:
+        reference_field = (
+            '<label>原版核对编号（可选）<input type="text" name="reference" maxlength="16" '
+            f'value="{escaped_ref}" placeholder="16 位编号"></label>')
+    button = "生成原版问询单" if original_only else "核对新版"
+    old = "老房翻新" if template_key == "old_house" else "新房毛坯"
+    other_old = "new_house" if template_key == "old_house" else "old_house"
+    other_old_label = "新房毛坯" if template_key == "old_house" else "老房翻新"
+    templates = ((template_key, old), (other_old, other_old_label))
+    ranges = (("full", "全包 / 含主材"), ("base", "基础施工 / 不含主材"))
 
-    为什么单独一屏：新版报价回过来，人第一眼看的是总价。总价降了 6 百，
-    可能是因为补了问的漏项、同时把别的单价调高了——不逐条对，看不出来。
-    这一屏把「问的 19 条里改了几条」和「新版新加了什么」摆在同一张表上。
+    def options(pairs, selected):
+        return "".join(f'<option value="{key}"{" selected" if key == selected else ""}>{label}</option>'
+                       for key, label in pairs)
+
+    return f"""
+    <form class="followup-form no-print" action="{action}" method="post" enctype="multipart/form-data">
+      <label>原版报价单<input type="file" name="files" accept=".csv,.xlsx" required></label>
+      {revised}
+      <label>户型模板<select name="template_key">{options(templates, template_key)}</select></label>
+      <label>报价范围<select name="scope">{options(ranges, scope)}</select></label>
+      {reference_field}
+      <button type="submit">{button}</button>
+    </form>
     """
+
+
+FOLLOWUP_FORM_CSS = """
+<style>
+.followup-form{margin:16px 0 22px;padding:16px;border:1px solid #E4E2DC;background:#fff;
+ display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:12px}
+.followup-form label{display:flex;flex-direction:column;gap:4px;min-width:0;margin:0;font-size:13px}
+.followup-form input,.followup-form select,.followup-form button{font:inherit;padding:6px;max-width:100%}
+.followup-form button{border:0;border-radius:3px;background:#002FA7;color:white;cursor:pointer;align-self:end}
+@media print{.no-print{display:none!important}}
+</style>
+"""
+
+
+class FollowupInputError(ValueError):
+    def __init__(self, title, detail):
+        super().__init__(detail)
+        self.title = title
+
+
+def _followup_context(template_key, scope):
+    if template_key not in ("old_house", "new_house"):
+        raise FollowupInputError("模板不合法", "请选择老房翻新或新房毛坯。")
+    if scope not in ("full", "base"):
+        raise FollowupInputError("报价范围不合法", "请选择全包或基础施工。")
+
+
+def _followup_input_error(error):
+    return _err(error.title, html_mod.escape(str(error)), 400)
+
+
+def _verify_quote_reference(actual, supplied):
+    supplied = supplied.strip().lower()
+    if supplied and supplied != actual:
+        raise FollowupInputError("原版核对编号不符", "请核对原版报价单、户型模板和报价范围。")
+
+
+def _audit_followup_inputs(paths, labels, template_key, scope):
+    onto, templates, rules, coverage = _load_rules()
+    out = []
+    for path, label in zip(paths, labels, strict=True):
+        quote = clearance_mod.load_structured_quote(path, label, onto)
+        report = pipeline.audit([quote], onto, templates, rules, coverage, template_key=template_key, scope=scope)
+        out.append((quote, report[label]))
+    return out
+
+
+async def _read_followup_inputs(files, count, template_key, scope):
+    _followup_context(template_key, scope)
+    reader = partial(_audit_followup_inputs, template_key=template_key, scope=scope)
+    return await _read_quote_uploads(files, count, reader)
+
+
+async def _read_quote_uploads(files, count, reader):
+    if not files or len(files) != count:
+        if count == 2:
+            raise FollowupInputError("需要两份报价", "请分别上传原版和报价方回复的新版。")
+        raise FollowupInputError("需要一份原版报价", "请选择要向该报价方问询的原版。")
+    with tempfile.TemporaryDirectory(prefix="zmb_followup_") as tmp:
+        paths, labels = [], []
+        for i, uploaded in enumerate(files, start=1):
+            label = _label_from_name(uploaded.filename or f"第{i}份报价")
+            raw = await uploaded.read(MAX_BYTES + 1)
+            if not raw.strip():
+                raise FollowupInputError("空文件", f"《{label}》是空文件。")
+            if len(raw) > MAX_BYTES:
+                raise FollowupInputError("文件过大", f"《{label}》超过 4MB。")
+            ext = os.path.splitext(uploaded.filename or "")[1].lower()
+            if ext not in (".csv", ".xlsx"):
+                raise FollowupInputError("文档类型不符", "请选择 CSV 或 XLSX 报价单。")
+            path = os.path.join(tmp, f"v{i}{ext}")
+            with open(path, "wb") as f:
+                f.write(raw)
+            paths.append(path)
+            labels.append(label)
+        try:
+            return await run_in_threadpool(reader, paths, labels)
+        except clearance_mod.InvalidQuoteDocument as e:
+            raise FollowupInputError("文档类型不符", str(e)) from e
+        except pipeline.HeaderMismatchError as e:
+            raise FollowupInputError("表头不符", str(e)) from e
+        except ValueError as e:
+            raise FollowupInputError("报价单无法解析", str(e)) from e
+
+
+def _followup_link(path, template_key, scope, reference=""):
+    # 模板与范围已经过白名单检查，编号来自源报价哈希或十六进制校验。
+    query = f"template_key={template_key}&amp;scope={scope}"
+    if reference:
+        query += f"&amp;reference={reference}"
+    return f"{path}?{query}"
+
+
+@app.get("/followup/request", response_class=HTMLResponse)
+def followup_request_page(template_key: str = "old_house", scope: str = "full", reference: str = ""):
+    try:
+        _followup_context(template_key, scope)
+    except FollowupInputError as e:
+        return _followup_input_error(e)
+    form = _followup_form(template_key, scope, original_only=True, reference=reference)
+    selected = (f'<p>已选清标记录 <code>{html_mod.escape(reference)}</code>。请重新上传该报价方的原版。</p>'
+                if reference else "")
+    return _clearance_page(f"""
+      {FOLLOWUP_FORM_CSS}
+      <main class="wrap"><h1>生成报价问询单</h1>
+      <p class="lead">选择一家报价方的原版。保留问询单上的核对编号，收到回复后用它校验原版与核对范围。</p>
+      {selected}{form}
+      <p><a href="{_followup_link('/followup', template_key, scope)}">已有新版？直接复核</a></p>
+      </main>""")
+
+
+@app.post("/followup/request", response_class=HTMLResponse)
+async def followup_request_submit(files: List[UploadFile] = File(default=None),
+                                  template_key: Annotated[str, Form()] = "old_house",
+                                  scope: Annotated[str, Form()] = "full",
+                                  reference: Annotated[str, Form()] = ""):
+    try:
+        [(quote, report)] = await _read_followup_inputs(files, 1, template_key, scope)
+        inquiry = inquiry_mod.build(quote, report)
+        _verify_quote_reference(inquiry["meta"]["quote_reference"], reference)
+    except FollowupInputError as e:
+        return _followup_input_error(e)
+    url = _followup_link("/followup", template_key, scope, inquiry["meta"]["quote_reference"])
+    actions = f'<p class="no-print">可用浏览器打印功能保存问询单。收到回复后，<a href="{url}">上传同一家新版</a>。</p>'
+    return HTMLResponse(inquiry_mod.to_html(inquiry, top_html=actions), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/followup", response_class=HTMLResponse)
+def followup_page(template_key: str = "old_house", scope: str = "full", reference: str = ""):
+    try:
+        _followup_context(template_key, scope)
+    except FollowupInputError as e:
+        return _followup_input_error(e)
+    form = FOLLOWUP_FORM_CSS + _followup_form(template_key, scope, reference=reference)
+    if reference:
+        return _clearance_page(f"""
+          <main class="wrap"><h1>核对新版报价</h1>
+          <p class="lead">上传同一家报价方的两版，系统将按原版问询逐条复核。</p>{form}</main>
+        """)
+
     before = os.path.join(pipeline.DATA, "real", "feitai_budget.csv")
     after = os.path.join(pipeline.DATA, "samples", "feitai_change_demo.csv")
-    for p in (before, after):
-        if not os.path.isfile(p):
-            return _err("演示数据缺失", "仓库内未找到 %s。" % os.path.basename(p), 404)
-    try:
-        onto, templates, rules, coverage = _load_rules()
-
-        def one(path, label):
-            q = pipeline.build_line_index(pipeline.load_quote(path, label), onto)
-            r = pipeline.audit([q], onto, templates, rules, coverage,
-                               template_key="old_house")[q["label"]]
-            return q, r
-
-        q1, r1 = one(before, "翡翠台 · 原版")
-        q2, r2 = one(after, "翡翠台 · 变更版")
-        result = followup_mod.check(inquiry_mod.build(q1, r1), q2, r2, before_res=r1)
-    except Exception as e:  # noqa: BLE001
-        return _err("问询落实核对失败", str(e), 500)
-    return HTMLResponse(followup_mod.to_html(result, top_html=FOLLOWUP_FORM))
+    for path in (before, after):
+        if not os.path.isfile(path):
+            return _err("演示数据缺失", html_mod.escape(os.path.basename(path)), 404)
+    (q1, r1), (q2, r2) = _audit_followup_inputs(
+        [before, after], ["翡翠台 · 原版", "翡翠台 · 模拟新版"], "old_house", "full")
+    result = followup_mod.check(inquiry_mod.build(q1, r1), q2, r2, before_res=r1)
+    guide = '<p class="no-print">以下结果使用真实脱敏原版和人工构造的模拟新版。</p>'
+    return HTMLResponse(followup_mod.to_html(result, top_html=guide + form))
 
 
 @app.post("/followup", response_class=HTMLResponse)
 async def followup_upload(files: List[UploadFile] = File(default=None),
-                          template_key: str = Form("old_house")):
-    """用户自己的两版：原版 → 对方回的新版，逐条核对问询落实。
-
-    校验链路与 /diff 一致（大小 / 空文件 / 文档守门 / 表头），不另造一套。
-    模板由用户选：选错模板，漏项结论全错，所以做成显式参数而不是猜。
-    """
-    if not files or len(files) != 2:
-        return _err("需要两份报价", "请选择 2 份：第 1 份原版、第 2 份对方回的新版。", 400)
-    if template_key not in ("old_house", "new_house"):
-        return _err("模板不合法", "template_key 只能是 old_house 或 new_house。", 400)
-    tmp = tempfile.mkdtemp(prefix="zmb_followup_")
-    paths = []
+                          template_key: Annotated[str, Form()] = "old_house",
+                          scope: Annotated[str, Form()] = "full",
+                          reference: Annotated[str, Form()] = ""):
     try:
-        for i, f in enumerate(files, start=1):
-            raw = await f.read()
-            if not raw.strip():
-                return _err("空文件", "《%s》是空文件。" % (f.filename or i), 400)
-            if len(raw) > MAX_BYTES:
-                return _err("文件过大", "《%s》超过 4MB。" % (f.filename or i), 400)
-            dst = os.path.join(tmp, "v%d%s" % (
-                i, os.path.splitext(f.filename or "")[1] or ".csv"))
-            with open(dst, "wb") as w:
-                w.write(raw)
-            paths.append((_label_from_name(f.filename or "第%d份" % i), dst))
-        onto, templates, rules, coverage = _load_rules()
-        for lb, p in paths:
-            ok_f, info_f = doc_gate.gate_file(p, lb)
-            if not ok_f:
-                raise WrongDocTypeError(info_f["message"])
-
-        def one(lb, p):
-            q = pipeline.build_line_index(pipeline.load_quote(p, lb), onto)
-            r = pipeline.audit([q], onto, templates, rules, coverage,
-                               template_key=template_key)[q["label"]]
-            return q, r
-
-        q1, r1 = one(*paths[0])
-        q2, r2 = one(*paths[1])
-        result = followup_mod.check(inquiry_mod.build(q1, r1), q2, r2, before_res=r1)
-        return HTMLResponse(followup_mod.to_html(result, top_html=FOLLOWUP_FORM))
-    except WrongDocTypeError as e:
-        return _err("文档类型不符", str(e), 400)
-    except pipeline.HeaderMismatchError as e:
-        return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
-    except Exception as e:  # noqa: BLE001
-        return _err("落实核对失败", str(e), 500)
-    finally:
-        for _, p in paths:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmp)
-        except OSError:
-            pass
+        (q1, r1), (q2, r2) = await _read_followup_inputs(files, 2, template_key, scope)
+        inquiry = inquiry_mod.build(q1, r1)
+        reference = reference.strip().lower()
+        _verify_quote_reference(inquiry["meta"]["quote_reference"], reference)
+    except FollowupInputError as e:
+        return _followup_input_error(e)
+    result = followup_mod.check(inquiry, q2, r2, before_res=r1)
+    form = FOLLOWUP_FORM_CSS + _followup_form(template_key, scope, reference=reference)
+    return HTMLResponse(followup_mod.to_html(result, top_html=form), headers={"Cache-Control": "no-store"})
 
 
 DIFF_FORM = """<form method="post" action="/diff" enctype="multipart/form-data"
@@ -1094,11 +1189,19 @@ DIFF_FORM = """<form method="post" action="/diff" enctype="multipart/form-data"
 <div style="font-size:13px;font-weight:600;margin-bottom:4px">比你自己手上的两版</div>
 <div style="font-size:12px;color:#8A877F;margin-bottom:10px">
   第 1 份是原版、第 2 份是变更后（CSV / XLSX）。只比同一项目、同一计价口径的两版，不做跨公司比价。</div>
-<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px">
-<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px;margin-left:8px">
+<label>原版报价单<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px"></label>
+<label>新版报价单<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px"></label>
 <button type="submit" style="margin-left:10px;padding:6px 16px;background:#002FA7;color:#fff;
  border:0;border-radius:2px;font-size:13px;cursor:pointer">对比</button>
 </form>"""
+
+
+def _compare_diff_inputs(paths, labels):
+    onto, _, _, _ = _load_rules()
+    q1, q2 = [clearance_mod.load_structured_quote(path, label, onto)
+              for path, label in zip(paths, labels, strict=True)]
+    q1["file"], q2["file"] = f"原版 · {labels[0]}", f"新版 · {labels[1]}"
+    return diff_mod.diff(q1, q2)
 
 
 @app.get("/diff", response_class=HTMLResponse)
@@ -1124,45 +1227,11 @@ def diff_page():
 
 @app.post("/diff", response_class=HTMLResponse)
 async def diff_upload(files: List[UploadFile] = File(default=None)):
-    if not files or len(files) != 2:
-        return _err("需要两份报价", "请选择 2 份：第 1 份原版、第 2 份变更后。", 400)
-    tmp = tempfile.mkdtemp(prefix="zmbdiff_")
-    paths = []
     try:
-        for i, f in enumerate(files, start=1):
-            raw = await f.read()
-            if not raw.strip():
-                return _err("空文件", "《%s》是空文件。" % (f.filename or i), 400)
-            if len(raw) > MAX_BYTES:
-                return _err("文件过大", "《%s》超过 4MB。" % (f.filename or i), 400)
-            dst = os.path.join(tmp, "v%d%s" % (i, os.path.splitext(f.filename or "")[1] or ".csv"))
-            with open(dst, "wb") as w:
-                w.write(raw)
-            paths.append((_label_from_name(f.filename or "第%d份" % i), dst))
-        onto, _, _, _ = _load_rules()
-        for lb, p in paths:
-            ok_f, info_f = doc_gate.gate_file(p, lb)
-            if not ok_f:
-                raise WrongDocTypeError(info_f["message"])
-        q1 = pipeline.build_line_index(pipeline.load_quote(paths[0][1], paths[0][0]), onto)
-        q2 = pipeline.build_line_index(pipeline.load_quote(paths[1][1], paths[1][0]), onto)
-        return HTMLResponse(diff_mod.to_html(diff_mod.diff(q1, q2), top_html=DIFF_FORM))
-    except WrongDocTypeError as e:
-        return _err("文档类型不符", str(e), 400)
-    except pipeline.HeaderMismatchError as e:
-        return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
-    except Exception as e:  # noqa: BLE001
-        return _err("对比失败", str(e), 500)
-    finally:
-        for _, p in paths:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmp)
-        except OSError:
-            pass
+        result = await _read_quote_uploads(files, 2, _compare_diff_inputs)
+    except FollowupInputError as e:
+        return _followup_input_error(e)
+    return HTMLResponse(diff_mod.to_html(result, top_html=DIFF_FORM), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/perceive", response_class=HTMLResponse)
@@ -1581,40 +1650,126 @@ def metrics(fmt: str = "prom"):
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
-def _render_clearance_html(data, source_label="内置三单样例"):
-    rank_rows = "".join(
-        "<tr><td>#%d</td><td>%s</td><td>%s</td><td><b>%s</b></td><td>%.1f / 100</td><td>%s</td></tr>" % (
-            r["rank"], html_mod.escape(r["quote"]), fmt_money(r["nominal_total"]),
-            fmt_money(r["true_cost_est"]), r["quality_score"], html_mod.escape(r["open_exposure_level"]),
-        ) for r in data["ranking_by_true_cost"]
-    )
-    unbal_rows = "".join(
-        "<tr><td>%s</td><td>%s</td><td>第 %s 行</td><td>%s</td><td>%.2f</td><td>%.2f</td><td>%+.1f%%（%s）</td></tr>" % (
-            html_mod.escape(a["quote"]), html_mod.escape(a["cid"]), html_mod.escape(str(a["row"])),
-            html_mod.escape(a["item"]), a["unit_price"], a["median_price"],
-            a["deviation_pct"], html_mod.escape(a["direction"]),
-        ) for a in data["unbalanced_alerts"][:30]
-    ) or '<tr><td colspan="7">未检出偏离中位数 ≥ ±40% 的不平衡报价项</td></tr>'
-    dim_alerts = [a for q in data["quotes"].values() for a in q.get("unit_dim_alerts", [])]
-    dim_rows = "".join(
-        "<tr><td>%s</td><td>第 %s 行</td><td>%s</td><td>%s</td><td>%s → %s</td></tr>" % (
-            html_mod.escape(a["quote"]), html_mod.escape(str(a["row"])), html_mod.escape(a["item"]),
-            html_mod.escape(a["cid"]), html_mod.escape(a["expected_unit"]), html_mod.escape(a["actual_unit"]),
-        ) for a in dim_alerts
-    ) or '<tr><td colspan="5">未检出 ㎡ ↔ m 跨量纲错写（C7 红队 A3 专项守门已启用）</td></tr>'
+def _clearance_table(headers, rows, empty):
+    head = "".join(f'<th scope="col">{html_mod.escape(h)}</th>' for h in headers)
+    if not rows:
+        return f'<p class="note">{html_mod.escape(empty)}</p>'
+    return f'<div class="clr-table" tabindex="0"><table class="draft"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+
+
+def _clearance_page(body):
+    head = PAGE.split("<body>", 1)[0].replace("__CSS__", CSS)
+    return HTMLResponse(f"{head}<body>{NAV}{body}</body></html>")
+
+
+def _render_clearance_html(data, source_label="合成三单样例", *, template_key="old_house", scope="full"):
+    def cell(value):
+        return html_mod.escape(str(value))
+
+    def row(*values, action=None):
+        contents = "".join(f"<td>{cell(value)}</td>" for value in values)
+        if action:
+            contents += f'<td class="no-print">{action}</td>'
+        return f"<tr>{contents}</tr>"
+
+    ranks, checks, adjustments = [], [], []
+    exposure = {"low": "低", "medium": "中", "high": "高"}
+    for r in data["ranking_by_true_cost"]:
+        stats = data["quotes"][r["quote"]]
+        url = _followup_link("/followup/request", template_key, scope, stats.get("quote_reference", ""))
+        ranks.append(row(
+            r["quote"], f'{r["nominal_total"]:,.2f}', f'+{r["missing_est"]:,.2f}',
+            f'−{r["duplicate_deduct"]:,.2f}', f'{r["true_cost_est"]:,.2f}',
+            f'{r["quality_score"]:.1f} / 100',
+            f'{exposure[r["open_exposure_level"]]} · {stats["open_clause_ratio"]:.1%}',
+            action=f'<a href="{url}" aria-label="生成 {cell(r["quote"])} 的问询单">生成问询单</a>',
+        ))
+        for a in stats["cost_adjustments"]:
+            refs = "、".join(f'{ref["quote"]} {ref["amount"]:,.2f} 元' for ref in a["references"])
+            adjustments.append(row(r["quote"], a["item"], f'{a["delta"]:+,.2f}', a["basis"],
+                                   "、".join(map(str, a["rows"])) or refs or "查对应工序参照价"))
+        for a in stats["unit_dim_alerts"]:
+            checks.append(row(r["quote"], a["row"], a["item"], f'{a["actual_unit"]} → {a["expected_unit"]}',
+                              "确认实际计价单位与工程量，请报价方修订该行。"))
+        for a in stats["zero_price_alerts"]:
+            checks.append(row(r["quote"], a["row"], a["item"], f'单价 {a["unit_price"]:,.2f} 元',
+                              "确认是否已包含在总价、确属赠送，或将另行收费。"))
+        for a in stats["open_clause_rows"]:
+            terms = " / ".join(dict.fromkeys(text for text in (a["spec"], a["note"]) if text))
+            checks.append(row(r["quote"], a["row"], a["item"], terms or "、".join(a["keywords"]),
+                              "请报价方写明包含范围、计量方法与结算上限。"))
+        for a in stats["split_clusters"]:
+            checks.append(row(r["quote"], "、".join(map(str, a["rows"])), a["item"], "同工序分多行报价",
+                              "确认各行的施工范围和计价基数，核对收费是否重叠。"))
+
+    alerts = []
+    for a in data["unbalanced_alerts"]:
+        sources = "".join(
+            f'<li>{cell(e["quote"])} · 序号 {cell(e["row"])} · {cell(e["item"])} · '
+            f'{cell(e["unit_price"])} 元/{cell(e["unit"])}'
+            f'{" · " + cell(e["spec"]) if e["spec"] else ""}'
+            f'{" · " + cell(e["note"]) if e["note"] else ""}</li>'
+            for e in a["comparison_rows"]
+        )
+        alerts.append(f"""
+        <details><summary>{cell(a["quote"])} · 序号 {cell(a["row"])} · {cell(a["item"])}
+          <strong>{a["deviation_pct"]:+.1f}%</strong></summary>
+          <p>{cell(a["basis"])}。请报价方说明差价对应的施工内容。</p>
+          <ul>{sources}</ul>
+        </details>""")
+
+    held_rows = [
+        row(e["quote"], e["row"], e["item"], e["unit"] or "未填", e["spec"] or "未填",
+            e["note"] or "未填", e["reason"])
+        for group in data["comparison_holds"] for e in group["rows"]
+    ]
+    held_table = _clearance_table(("报价方", "序号", "明细", "单位", "规格工艺", "备注", "暂缓原因"),
+                                  held_rows, "当前没有需要暂缓比价的同工序明细。")
+    ranking_table = _clearance_table(
+        ("报价方", "原报价 ¥", "补项估算 ¥", "剔重估算 ¥", "调整后估算 ¥", "可核对分", "开口项金额占比", "问询"),
+        ranks, "没有可排序的报价。")
+    adjustment_table = _clearance_table(
+        ("报价方", "工序", "估算增减 ¥", "计算依据", "序号或参照报价"),
+        adjustments, "没有计入金额的补项或剔重估算。")
+    review_table = _clearance_table(("报价方", "序号", "明细", "原表依据", "建议问询"),
+                                    checks, "没有触发零负价、计量单位、开口条款或拆项问询。")
+    reversal = ('<p class="clr-flag">原报价最低的一家，补漏剔重后已被更低的估算价反超。</p>'
+                if data["low_price_reversal"] else "")
+    alert_html = "".join(alerts) or '<p class="note">当前可比行没有达到 ±40% 的单价偏离阈值。</p>'
     return f"""
-    <h1>多单工程清标对照（Bid Clearance v1 · C1–C7）</h1>
-    <p class="note">数据来源：{html_mod.escape(source_label)} ｜ 清标指纹：<code>{html_mod.escape(data['clearance_fingerprint'])}</code> ｜ 边界：{html_mod.escape(data['boundary'])}</p>
-    <h2>一、真实成本排序与可核对质量分</h2>
-    <table><thead><tr><th>排名</th><th>报价方</th><th>名义总价</th><th>补漏后真实成本</th><th>可核对质量分</th><th>开口敞口等级</th></tr></thead>
-    <tbody>{rank_rows}</tbody></table>
-    <h2>二、跨单不平衡报价预警（偏离中位数 ≥ ±40%，共 {data['unbalanced_count']} 项）</h2>
-    <table><thead><tr><th>报价方</th><th>工序概念</th><th>原表行</th><th>项目名称</th><th>单价</th><th>跨单中位价</th><th>偏离度</th></tr></thead>
-    <tbody>{unbal_rows}</tbody></table>
-    <h2>三、C7 单单量纲错写红线（㎡ ↔ m，共 {len(dim_alerts)} 项）</h2>
-    <table><thead><tr><th>报价方</th><th>原表行</th><th>项目名称</th><th>工序概念</th><th>默认量纲 → 实写单位</th></tr></thead>
-    <tbody>{dim_rows}</tbody></table>
-    <p style="margin-top:20px"><a href="/clearance">重新上传多单清标</a>　·　<a href="/clearance/demo">看三单样例清标</a></p>
+    <style>
+    .clr {{padding-top:36px}}
+    .clr h1 {{font-size:clamp(32px, 5vw, 52px)}}
+    .clr .lead {{margin:10px 0 20px}}
+    .clr .clr-table {{overflow-x:auto}}
+    .clr table.draft {{min-width:660px;font-variant-numeric:tabular-nums}}
+    .clr table.draft th, .clr table.draft td {{padding:10px 8px;overflow-wrap:anywhere}}
+    .clr table.draft tbody tr:nth-child(odd) {{background:#fff}}
+    .clr details {{border:1px solid var(--line);background:#fff;padding:12px 16px;margin:8px 0}}
+    .clr summary {{cursor:pointer;font-weight:600;overflow-wrap:anywhere}}
+    .clr summary strong {{color:var(--red)}}
+    .clr details p, .clr details li {{line-height:1.55;overflow-wrap:anywhere}}
+    .clr-flag {{border-left:3px solid var(--red);padding:8px 12px;background:#fff}}
+    </style>
+    <main class="wrap clr">
+      <div class="kicker">{cell(source_label)} · {data['quote_count']} 份报价单</div>
+      <h1>多单清标</h1>
+      <p class="lead">先看调整后的估算，再回到原表逐项确认。</p>
+      <p class="no-print"><a href="#clearance-questions">看清标问询事项</a>　·　<a href="/clearance">上传新报价</a></p>
+      <h2>报价调整明细</h2>
+      {reversal}
+      {ranking_table}
+      <p class="note">调整后估算 = 原报价 + 高置信度补项估算 − 高置信度剔重估算。开口项按已列账面额统计，结算上限由报价方确认。</p>
+      <details><summary>核对补项与剔重依据 · {len(adjustments)} 项</summary>{adjustment_table}</details>
+      <h2 id="clearance-questions">问询清单</h2>
+      <p class="note">序号取自报价单的序号列，未填写时使用解析明细顺序。</p>
+      {review_table}
+      <h2>同口径单价偏离 · {data['unbalanced_count']} 项</h2>
+      <p class="note">至少两家同时满足工序、单位和文本口径条件才比较。每家只取一条明细。显示的偏离基于本次报价，价格差异需结合材料与施工范围确认。</p>
+      {alert_html}
+      <details><summary>暂缓比价的明细 · {len(held_rows)} 行</summary>{held_table}</details>
+      <p class="note">清标指纹 <code>{cell(data['clearance_fingerprint'])}</code> · {cell(data['boundary'])}</p>
+    </main>
     """
 
 
@@ -1622,8 +1777,9 @@ def _render_clearance_html(data, source_label="内置三单样例"):
 def clearance_upload_page():
     """多单工程清标上传页：支持用户上传 2~4 份 CSV/XLSX 现场跑 C1-C7 清标。"""
     body = """
-    <h1>多单工程清标（上传 2–4 份报价单）</h1>
-    <p class="note">覆盖 C1 不平衡报价（≥±40%）、C2 零/负单价、C3 恶意拆项聚集、C4 开口条款敞口、C5 真实成本排序、C6 可核对质量分、C7 单单量纲错写（㎡↔m）。</p>
+    <main class="wrap">
+    <h1>多单清标</h1>
+    <p class="lead">上传同一个装修项目的 2–4 份报价单，核对漏项、重复计价、开口条款与同口径单价。</p>
     <form action="/clearance" method="post" enctype="multipart/form-data" style="margin:18px 0;padding:18px;border:1px solid #DCDCD6;background:#fff">
       <p><label>选择 2–4 份报价单（CSV / XLSX）：<br><input type="file" name="files" multiple required accept=".csv,.xlsx" style="margin-top:8px"></label></p>
       <p style="margin-top:12px">
@@ -1642,46 +1798,35 @@ def clearance_upload_page():
       </p>
       <p style="margin-top:16px">
         <button type="submit" style="padding:9px 18px;background:#002FA7;color:#fff;border:0;cursor:pointer">开始多单清标</button>
-        <a href="/clearance/demo" style="margin-left:14px">直接用内置三单样例体验 →</a>
+        <a href="/clearance/demo" style="margin-left:14px">查看合成三单样例 →</a>
       </p>
     </form>
+    </main>
     """
-    return _sub_page(body)
+    return _clearance_page(body)
 
 
 async def _run_uploaded_clearance(files, template_key="old_house", scope="full"):
-    if not files or len(files) < 2 or len(files) > MAX_FILES:
+    if not files or not MIN_FILES <= len(files) <= MAX_FILES:
         raise ValueError("多单清标请上传 2–4 份报价单文件")
-    tmp = tempfile.mkdtemp(prefix="zmb_clr_")
-    saved = []
-    try:
+    with tempfile.TemporaryDirectory(prefix="zmb_clr_") as tmp:
+        saved, labels = [], []
         for i, f in enumerate(files, start=1):
-            raw = await f.read()
+            raw = await f.read(MAX_BYTES + 1)
             if not raw.strip() or len(raw) > MAX_BYTES:
                 raise ValueError("文件为空或超过 4MB 限制: %s" % (f.filename or f"quote_{i}"))
             ext = os.path.splitext(f.filename or "")[1].lower()
             if ext not in (".csv", ".xlsx"):
-                ext = ".csv"
-            stem = _label_from_name(f.filename or f"quote_{i}")
-            dst = os.path.join(tmp, f"{stem}_{i}{ext}")
+                raise ValueError("清标支持 CSV 和 XLSX 文件")
+            labels.append(_label_from_name(f.filename))
+            dst = os.path.join(tmp, f"{i}{ext}")
             with open(dst, "wb") as w:
                 w.write(raw)
-            ok, info = doc_gate.gate_file(dst, f.filename or dst)
-            if not ok:
-                raise WrongDocTypeError(info.get("message") or f"非报价单文件: {f.filename}")
             saved.append(dst)
+        data = await run_in_threadpool(clearance_mod.clearance_from_paths, saved,
+                                       template_key=template_key, scope=scope, labels=labels)
         _METRICS["clearance_runs"] += 1
-        return clearance_mod.clearance_from_paths(saved, template_key=template_key, scope=scope)
-    finally:
-        for p in saved:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmp)
-        except OSError:
-            pass
+        return data
 
 
 @app.post("/clearance", response_class=HTMLResponse)
@@ -1693,11 +1838,12 @@ async def clearance_upload_submit(request: Request, files: List[UploadFile] = Fi
         return _err("请求过于频繁", "请稍后再试", 429)
     try:
         data = await _run_uploaded_clearance(files, template_key=template_key, scope=scope)
-    except (ValueError, WrongDocTypeError) as e:
-        return _err("清标输入不通过", str(e), 400)
-    except Exception as e:  # noqa: BLE001
-        return _err("清标执行失败", str(e), 500)
-    return _sub_page(_render_clearance_html(data, source_label="用户上传 %d 份报价单" % len(files)))
+    except ValueError as e:
+        return _err("清标输入不通过", html_mod.escape(str(e)), 400)
+    response = _clearance_page(_render_clearance_html(
+        data, source_label="用户上传", template_key=template_key, scope=scope))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/clearance")
@@ -1710,11 +1856,9 @@ async def api_clearance_upload(request: Request, files: List[UploadFile] = File(
         return JSONResponse({"error": "rate limited"}, status_code=429)
     try:
         data = await _run_uploaded_clearance(files, template_key=template_key, scope=scope)
-        return JSONResponse(data)
-    except (ValueError, WrongDocTypeError) as e:
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+    except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse({"error": str(e)}, status_code=500)
 
 
 @app.get("/api/clearance/demo")
@@ -1731,7 +1875,7 @@ def clearance_demo():
     _METRICS["clearance_runs"] += 1
     paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
     data = clearance_mod.clearance_from_paths(paths)
-    return _sub_page(_render_clearance_html(data, source_label="内置三单样例"))
+    return _clearance_page(_render_clearance_html(data))
 
 
 if __name__ == "__main__":

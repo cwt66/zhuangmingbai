@@ -17,6 +17,14 @@
 3. **要求书面答复**：口头承诺等于没有，所以每条都写明「请在报价单/合同中书面补充」。
 """
 from datetime import datetime
+import hashlib
+from html import escape
+import json
+
+try:
+    from . import pipeline
+except ImportError:
+    import pipeline
 
 # 量纲中文名：问询单里不能出现 area/length 这种内部枚举值，对方看不懂。
 DIM_CN = {"area": "面积", "length": "长度", "count": "个数",
@@ -34,9 +42,8 @@ ASK = {
                        "①是否包含在报价内？②施工时能否提供过程记录（照片/签字）作为验收依据？",
     "duplicate": "本项目出现多行计价（行 {lines}），请说明各行分别对应什么工作内容；"
                  "如为同一工作，请合并计价。",
-    "arithmetic": "第 {line} 行合价与「数量×单价」不一致（差 {diff} 元），请核对后更正。",
-    "recon": "报价单明细合计（{detail}）加取费（{fee}）为 {calc}，与印刷合计 {grand} 相差 {diff} 元，"
-             "请说明差额来源。",
+    "recon": "按明细 {detail} 元、取费 {fee} 元和带符号减项 {discount} 元相加得到 {calc} 元。"
+             "印刷合计 {grand} 元，差额 {diff} 元。请说明差额来源。",
     "vague": "该行含「{pattern}」表述，金额未锁定。请写明单价、计量方式与上限。",
     # 跨单口径：不指控「你多报」，只指出「量纲不同，没法直接比」。
     "unit_cross": "贵司此项按「{mine}」计价；同批另外 {n} 家为：{others}。"
@@ -70,6 +77,15 @@ def _cn(i):
 
 def _lines(seq):
     return "、".join(str(x) for x in seq) if seq else "—"
+
+
+def quote_reference(quote, template, scope):
+    """绑定原版行项与审核口径。重传时可校验源报价，文件名与格式不进入编号。"""
+    fields = ("no", "name", "unit", "spec", "note", "qty", "price", "amount")
+    blocks = [[{key: row.get(key) for key in fields} for row in quote.get(kind, [])]
+              for kind in ("rows", "summary_rows")]
+    payload = json.dumps([template, scope, *blocks], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def build(quote, res, cross_unit=None):
@@ -122,26 +138,28 @@ def build(quote, res, cross_unit=None):
         n = 0
         for x in arith:
             n += 1
-            diff = (x.get("amount") or 0)
-            items.append({"no": n, "subject": "第 %s 行算术不符" % (x.get("line") or "—"),
-                          "ask": ASK["arithmetic"].format(line=x.get("line") or "—", diff=_fmt(diff)),
+            items.append({"no": n, "subject": "序号 %s 的算术核对" % (x.get("line") or "—"),
+                          "ask": f'{x.get("issue") or "请核对合价与数量 × 单价差异"}。请在新版列明计算方式。',
                           "basis": (x.get("evidence") or {}).get("basis", ""),
                           "kind": "arithmetic", "cid": x.get("cid"),
                           "line": x.get("line")})
         rec = (res.get("recon") or {})
-        if rec.get("diff") is not None:
+        if rec.get("ok") is False and rec.get("diff") is not None:
             n += 1
             items.append({
                 "no": n, "subject": "整单合计对不上（差 %s 元）" % _fmt(rec["diff"]),
                 "ask": ASK["recon"].format(
                     detail=_fmt(rec.get("detail_sum")), fee=_fmt(rec.get("fee_sum")),
-                    calc=_fmt((rec.get("detail_sum") or 0) + (rec.get("fee_sum") or 0)),
+                    discount=_fmt(rec.get("discount_sum") or 0),
+                    calc=_fmt((rec.get("detail_sum") or 0) + (rec.get("fee_sum") or 0)
+                              + (rec.get("discount_sum") or 0)),
                     grand=_fmt((rec.get("grand") or {}).get("amount")), diff=_fmt(rec["diff"])),
                 "basis": "印刷合计 vs 逐行明细之和 + 派生取费",
                 "kind": "recon"})
-        sections.append({"title": "请核对的算术与合计（%d 项）" % len(items),
-                         "intro": "这些是可以用加减法直接验证的差异，请核对后给出更正版。",
-                         "items": items})
+        if items:
+            sections.append({"title": "请核对的算术与合计（%d 项）" % len(items),
+                             "intro": "请复算数量、单价与合价，并提供更正版。",
+                             "items": items})
 
     cross = cross_unit
     if cross is None:
@@ -172,7 +190,10 @@ def build(quote, res, cross_unit=None):
             items.append({"no": i, "subject": "%s（计量口径）" % x["concept"],
                           "ask": ask, "basis": basis,
                           "kind": "unit", "cid": x.get("cid"),
-                          "dims": list(x.get("dims") or [])})
+                          "dims": list(x.get("dims") or []),
+                          "cross_quote": bool(others),
+                          "target_dims": sorted({pipeline.unit_dim(u) for units in others.values()
+                                                 for u in units} - {None, "item"})})
         sections.append({
             "title": "请确认的计量口径（%d 项）" % len(items),
             "intro": "这些项目的计量单位不是同一量纲（面积 / 长度 / 个数），单看单价会得出"
@@ -188,7 +209,8 @@ def build(quote, res, cross_unit=None):
                           "ask": o["confirm"] + "（请书面答复并作为合同附件）",
                           "basis": "原文命中：%s；涉及金额 %s 元" % (
                               "、".join(o.get("patterns") or []), _fmt(o.get("amount"))),
-                          "kind": "obligation", "patterns": list(o.get("patterns") or [])})
+                          "kind": "obligation", "obligation_id": o.get("id"),
+                          "patterns": list(o.get("patterns") or [])})
         sections.append({"title": "请书面确认的开口条款（%d 类）" % len(obs),
                          "intro": "这些条款意味着金额尚未锁定。请把答案写进合同，不要只口头承诺。",
                          "items": items})
@@ -202,6 +224,7 @@ def build(quote, res, cross_unit=None):
     meta = {
         "title": "报价问询单",
         "generated": datetime.now().strftime("%Y-%m-%d"),
+        "quote_reference": quote_reference(quote, res.get("template_key"), res.get("scope")),
         "quote_label": quote.get("label") or "",
         "declared_total": quote.get("total"),
         "printed_total": ((res.get("recon") or {}).get("grand") or {}).get("amount"),
@@ -219,7 +242,7 @@ def to_markdown(inq):
              m["quote_label"], _fmt(m["declared_total"]),
              ("｜印刷合计 %s 元" % _fmt(m["printed_total"])) if m["printed_total"] else "",
              m["generated"]),
-         "> 计价体系：%s" % (m["pricing"] or "—"), "",
+         "> 计价体系：%s｜原版核对编号 %s" % (m["pricing"] or "—", m.get("quote_reference") or "—"), "",
          "本单共需澄清 **%d** 处。以下是逐条问询，可直接发给报价方；每条都附了核对依据，" % m["n_items"],
          "对方可以逐项核对，也便于双方在签约前把口径定下来。", ""]
     for s in inq["sections"]:
@@ -247,7 +270,7 @@ def to_markdown(inq):
     return "\n".join(L) + "\n"
 
 
-def to_html(inq):
+def to_html(inq, top_html=""):
     """打印级 A4 版式，与审计报告同一视觉体系（IKB × 纸白 × 墨黑）。"""
     m = inq["meta"]
     css = """
@@ -268,35 +291,38 @@ h2 .idx{color:var(--ikb);margin-right:8px}
 .item .q{margin:6px 0 0}
 .item .b{color:var(--grey);font-size:12.5px;margin-top:4px}
 footer{margin-top:36px;border-top:1px solid var(--hair);padding-top:12px;color:var(--faint);font-size:12px}
-@media print{body{background:#fff}.wrap{padding:0}}
+@media print{body{background:#fff}.wrap{padding:0}.no-print{display:none}}
 """
     parts = [
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
-        "<title>%s · %s</title><style>%s</style></head><body>" % (m["title"], m["quote_label"], css),
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        "<title>%s · %s</title><style>%s</style></head><body>" % (escape(m["title"]), escape(m["quote_label"]), css),
         '<div class="masthead"><div class="brand">装明白 · 报价问询单</div>'
         '<div style="font-size:12px">%s</div></div>' % m["generated"],
         '<div class="wrap">',
         "<h1>%s</h1>" % m["title"],
         '<div class="sub">针对：%s｜明细合计 %s 元%s｜计价体系：%s</div>' % (
-            m["quote_label"], _fmt(m["declared_total"]),
+            escape(m["quote_label"]), _fmt(m["declared_total"]),
             ("｜印刷合计 %s 元" % _fmt(m["printed_total"])) if m["printed_total"] else "",
-            m["pricing"] or "—"),
+            escape(m["pricing"] or "—")),
+        '<div class="sub">原版核对编号 <code>%s</code></div>' % escape(m.get("quote_reference") or "—"),
         "<p>本单共需澄清 <b>%d</b> 处。以下逐条问询可直接发给报价方，每条附核对依据。</p>" % m["n_items"],
+        top_html,
     ]
     for si, s in enumerate(inq["sections"], start=1):
-        parts.append('<h2><span class="idx">%02d</span>%s</h2>' % (si, s["title"]))
-        parts.append('<div class="intro">%s</div>' % s["intro"])
+        parts.append('<h2><span class="idx">%02d</span>%s</h2>' % (si, escape(s["title"])))
+        parts.append('<div class="intro">%s</div>' % escape(s["intro"]))
         for it in s["items"]:
             parts.append('<div class="item"><div class="t">%d. %s</div>'
                          '<div class="q">%s</div>%s</div>' % (
-                             it["no"], it["subject"], it["ask"],
-                             ('<div class="b">依据：%s</div>' % it["basis"]) if it["basis"] else ""))
+                             it["no"], escape(it["subject"]), escape(it["ask"]),
+                             ('<div class="b">依据：%s</div>' % escape(it["basis"])) if it["basis"] else ""))
     if m["evidence"]:
         parts.append('<h2><span class="idx">%02d</span>请随合同提供的验收凭证</h2>'
                      % (len(inq["sections"]) + 1))
         for e in m["evidence"]:
             parts.append('<div class="item"><div class="t">%s</div>'
-                         '<div class="q">%s</div></div>' % (e["title"], e["evidence"]))
+                         '<div class="q">%s</div></div>' % (escape(e["title"]), escape(e["evidence"])))
     parts.append("<footer>本问询单由装明白根据报价单原文生成，只做计费与口径核对，"
                  "不评价价格高低、不评价施工质量。所有条目可回到原表行号核对。</footer>")
     parts.append("</div></body></html>")

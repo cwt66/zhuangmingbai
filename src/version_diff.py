@@ -1,181 +1,226 @@
 # -*- coding: utf-8 -*-
-"""两版报价对比：回答「补漏之后，钱到底多了没有」。
-
-为什么要做这一层
-----------------
-审计回答的是「这一份报价有没有问题」；业主真正在签约现场问的是另一句话：
-「你上次报 15 万，这次怎么 17 万，多在哪？」
-
-这两个问题不是一回事：
-- 漏项、重复、算术错，是**同一份**报价内部的判断；
-- 涨价、减项、换材料，是**两份**报价之间的差异，必须逐行配对才能说清。
-
-GitHub 上 `KanadeK/boq-diff`（本地优先的 BOQ 版本对比）做的就是这件事，
-但它只做 Excel 表格 diff；我们的差别是：**先按本体对齐到工序概念，再比数量与单价**，
-所以「拆墙」和「墙体拆除」能被认成同一项，而不是两行陌生文本。
-
-口径（必须写进材料）
---------------------
-1. 只比**同一项目、同一套计价口径**的两版；不做跨公司比价（那是「贵不贵」，我们不做）。
-2. 配对键：本体概念 id（cid）优先，没有 cid 时退回规范化名称；同一概念多行时按行序配对。
-3. **单位变了不比金额**：m → m2 这种，单列到 `unit_mismatch`，不参与净变化计算。
-4. 输出的是「账面差额」，不是「应该赔多少」；不判断哪一版更合理。
-
-用法：
-    from version_diff import diff
-    d = diff(q1, q2)          # q1/q2 来自 pipeline.build_line_index
-"""
+"""同一工程的两版报价对照，区分可核验的金额变化与待复核的明细。"""
+from collections import defaultdict
+import math
 import re
 import unicodedata
 
+try:
+    from . import money, pipeline
+except ImportError:
+    import money
+    import pipeline
 
-def _norm_name(s):
-    """名称规范化：全半角、空白、常见连接符统一，便于没有 cid 时配对。"""
-    s = unicodedata.normalize("NFKC", str(s or ""))
-    s = re.sub(r"[\s\u3000]+", "", s)
-    s = re.sub(r"[·•\-—_/、,，。.:：;；()（）\[\]【】]", "", s)
-    return s.lower()
+
+LOCATION_TERMS = ("墙面", "顶面", "天花", "地面", "厨房", "卫生间", "阳台",
+                  "主卧", "次卧", "客厅", "餐厅", "玄关", "过道")
+
+
+def _content(value):
+    return "".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
 
 
 def _key(row):
     cid = row.get("cid")
-    if cid:
+    if cid and (row.get("align_conf", 1) or 0) >= 0.90:
         return "cid:" + str(cid)
-    return "name:" + _norm_name(row.get("name"))
-
-
-def _amount(row):
-    try:
-        return float(row.get("amount") or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    return "name:" + _content(row.get("name"))
 
 
 def _num(row, field):
     try:
-        return float(row.get(field) or 0)
+        value = float(row.get(field) or 0)
     except (TypeError, ValueError):
         return 0.0
+    if not math.isfinite(value):
+        raise ValueError("报价金额和工程量必须是有限数值")
+    return value
+
+
+def _amount(row):
+    return money.q2(_num(row, "amount"))
 
 
 def _brief(row):
     return {
-        "no": str(row.get("no") or ""),
-        "name": row.get("name") or "",
-        "spec": row.get("spec") or "",
-        "cid": row.get("cid"),
-        "unit": row.get("unit") or "",
-        "qty": _num(row, "qty"),
-        "price": _num(row, "price"),
-        "amount": _amount(row),
+        "no": str(row.get("no") or ""), "name": row.get("name") or "",
+        "spec": row.get("spec") or "", "note": row.get("note") or "", "cid": row.get("cid"),
+        "unit": row.get("unit") or "", "qty": _num(row, "qty"),
+        "price": _num(row, "price"), "amount": float(_amount(row)),
     }
 
 
-def _group(rows):
-    """按配对键分组，保持原表顺序（同一概念多行时靠行序配对）。"""
-    g = {}
-    for r in rows:
-        g.setdefault(_key(r), []).append(r)
-    return g
+def _signature(row):
+    return (_content(row.get("name")), _content(row.get("spec")), _content(row.get("note")),
+            pipeline.pricing_unit(row.get("unit")))
+
+
+def _index(rows, key):
+    grouped = defaultdict(list)
+    for pos, row in enumerate(rows):
+        grouped[key(row)].append(pos)
+    return grouped
+
+
+def _take_matches(before, after, key, *, equivalent=False):
+    """先匹配明确的明细，剩余项交给下一层证据。"""
+    indexed_before = _index(before, key)
+    indexed_after = _index(after, key)
+    pairs, used_before, used_after = [], set(), set()
+    for identity, left in indexed_before.items():
+        right = indexed_after.get(identity, [])
+        if not right or len(left) != len(right) or (len(left) != 1 and not equivalent):
+            continue
+        for i, j in zip(left, right):
+            pairs.append((before[i], after[j]))
+            used_before.add(i)
+            used_after.add(j)
+    return (pairs, [r for i, r in enumerate(before) if i not in used_before],
+            [r for j, r in enumerate(after) if j not in used_after])
+
+
+def _pair_group(before, after):
+    if not before or not after:
+        return [], before, after
+    if len(before) == len(after) == 1:
+        return [(before[0], after[0])], [], []
+
+    def exact(row):
+        return (*_signature(row), _num(row, "qty"), _num(row, "price"), _amount(row))
+
+    pairs, before, after = _take_matches(before, after, exact, equivalent=True)
+    for key in (lambda row: (*_signature(row), _num(row, "qty")), _signature,
+                lambda row: _signature(row)[:2]):
+        matched, before, after = _take_matches(before, after, key)
+        pairs.extend(matched)
+    return pairs, before, after
+
+
+def _different_scope(before, after):
+    if _content(before.get("spec")) != _content(after.get("spec")):
+        return True
+    a, b = _content(before.get("name")), _content(after.get("name"))
+    if a == b:
+        return False
+    def qualifiers(name):
+        return re.findall(r"\([^)]*\)", name), tuple(t for t in LOCATION_TERMS if t in name)
+
+    return qualifiers(a) != qualifiers(b)
+
+
+def _total(quote, rows):
+    total = quote.get("total")
+    if total is not None and total != "":
+        return money.q2(_num(quote, "total"))
+    return sum((_amount(row) for row in rows), money.q2(0))
 
 
 def diff(q1, q2):
-    """对比两版报价。返回可 JSON 序列化的 dict，字段含义见模块文档。"""
+    """按确定性证据配对，保留两版序号并提供逐分可复算的差额分解。"""
     rows1, rows2 = q1.get("rows") or [], q2.get("rows") or []
-    g1, g2 = _group(rows1), _group(rows2)
-
-    added, removed, changed, unit_mismatch = [], [], [], []
+    g1, g2 = _index(rows1, _key), _index(rows2, _key)
+    added, removed, changed, unit_mismatch, pending = [], [], [], [], []
     unchanged = 0
+    pending_delta = money.q2(0)
 
-    for key in list(g1.keys()) + [k for k in g2 if k not in g1]:
-        a, b = g1.get(key, []), g2.get(key, [])
-        for i in range(min(len(a), len(b))):
-            r1, r2 = a[i], b[i]
-            u1, u2 = (r1.get("unit") or "").strip(), (r2.get("unit") or "").strip()
+    def hold(left, right, reason):
+        nonlocal pending_delta
+        delta = sum((_amount(row) for row in right), money.q2(0)) - sum(
+            (_amount(row) for row in left), money.q2(0))
+        pending_delta += delta
+        pending.append({"before": [_brief(row) for row in left], "after": [_brief(row) for row in right],
+                        "delta_amount": float(delta), "reason": reason})
+
+    for key in dict.fromkeys((*g1, *g2)):
+        a = [rows1[i] for i in g1.get(key, [])]
+        b = [rows2[j] for j in g2.get(key, [])]
+        pairs, old_rest, new_rest = _pair_group(a, b)
+
+        if old_rest and new_rest:
+            hold(old_rest, new_rest, "同工序剩余明细无法唯一配对，请确认部位与范围")
+        else:
+            added.extend(map(_brief, new_rest))
+            removed.extend(map(_brief, old_rest))
+
+        for r1, r2 in pairs:
+            u1, u2 = r1.get("unit") or "", r2.get("unit") or ""
             d_amt = _amount(r2) - _amount(r1)
             d_qty = _num(r2, "qty") - _num(r1, "qty")
             d_price = _num(r2, "price") - _num(r1, "price")
-            if u1 and u2 and _norm_name(u1) != _norm_name(u2):
-                unit_mismatch.append({
-                    "name": r2.get("name") or r1.get("name") or "",
-                    "cid": r2.get("cid") or r1.get("cid"),
-                    "unit1": u1, "unit2": u2,
-                    "qty1": _num(r1, "qty"), "qty2": _num(r2, "qty"),
-                    "amount1": _amount(r1), "amount2": _amount(r2),
-                    "note": "单位不一致，金额不可直接相减",
-                })
+            item = {
+                "no1": str(r1.get("no") or ""), "no2": str(r2.get("no") or ""),
+                "cid": r2.get("cid") or r1.get("cid"), "name": r2.get("name") or r1.get("name") or "",
+                "unit1": u1, "unit2": u2, "qty1": _num(r1, "qty"), "qty2": _num(r2, "qty"),
+                "amount1": float(_amount(r1)), "amount2": float(_amount(r2)),
+                "delta_amount": float(d_amt),
+            }
+            if pipeline.pricing_unit(u1) != pipeline.pricing_unit(u2) or (
+                    not u1.strip() and not u2.strip() and (abs(d_qty) >= 1e-9 or abs(d_price) >= 1e-9 or d_amt)):
+                unit_mismatch.append(dict(item, note="计价单位不一致或缺失"))
+                pending_delta += d_amt
                 continue
-            if abs(d_qty) < 1e-9 and abs(d_price) < 1e-9:
+            if _different_scope(r1, r2):
+                hold([r1], [r2], "规格或施工部位变化，请确认新版是否沿用原施工范围")
+                continue
+            note_changed = _content(r1.get("note")) != _content(r2.get("note"))
+            reason = _reason(d_qty, d_price, d_amt, note_changed)
+            if not reason:
                 unchanged += 1
                 continue
-            changed.append({
-                "cid": r2.get("cid") or r1.get("cid"),
-                "name": r2.get("name") or r1.get("name") or "",
-                "unit": u2 or u1,
-                "qty1": _num(r1, "qty"), "qty2": _num(r2, "qty"),
-                "price1": _num(r1, "price"), "price2": _num(r2, "price"),
-                "amount1": _amount(r1), "amount2": _amount(r2),
-                "delta_qty": round(d_qty, 4),
-                "delta_price": round(d_price, 4),
-                "delta_amount": round(d_amt, 2),
-                "reason": _reason(d_qty, d_price),
-            })
-        for r in b[len(a):]:
-            added.append(_brief(r))
-        for r in a[len(b):]:
-            removed.append(_brief(r))
+            changed.append(dict(item, unit=u2 or u1, price1=_num(r1, "price"), price2=_num(r2, "price"),
+                                delta_qty=round(d_qty, 4), delta_price=round(d_price, 4), reason=reason,
+                                note1=r1.get("note") or "", note2=r2.get("note") or ""))
 
-    total1 = float(q1.get("total") or sum(_amount(r) for r in rows1))
-    total2 = float(q2.get("total") or sum(_amount(r) for r in rows2))
-    added_amount = sum(x["amount"] for x in added)
-    removed_amount = sum(x["amount"] for x in removed)
-    changed_delta = sum(x["delta_amount"] for x in changed)
+    total1, total2 = _total(q1, rows1), _total(q2, rows2)
+    added_amount = money.sum2(x["amount"] for x in added)
+    removed_amount = money.sum2(x["amount"] for x in removed)
+    changed_delta = money.sum2(x["delta_amount"] for x in changed)
     explained = added_amount - removed_amount + changed_delta
-    base = total1 or 1.0
-
+    ledger_delta = total2 - total1
+    unreconciled = ledger_delta - explained - pending_delta
+    movement = money.sum2(abs(x["amount"]) for x in [*added, *removed]) + money.sum2(
+        abs(x["delta_amount"]) for x in changed)
+    base = abs(total1)
     return {
         "v1": {"label": q1.get("label") or "v1", "file": q1.get("file") or "",
-               "rows": len(rows1), "total": round(total1, 2)},
+               "rows": len(rows1), "total": float(total1)},
         "v2": {"label": q2.get("label") or "v2", "file": q2.get("file") or "",
-               "rows": len(rows2), "total": round(total2, 2)},
+               "rows": len(rows2), "total": float(total2)},
         "added": sorted(added, key=lambda x: -x["amount"]),
         "removed": sorted(removed, key=lambda x: -x["amount"]),
         "changed": sorted(changed, key=lambda x: -abs(x["delta_amount"])),
         "unit_mismatch": unit_mismatch,
+        "pending": pending,
         "summary": {
-            "total1": round(total1, 2),
-            "total2": round(total2, 2),
-            "delta": round(total2 - total1, 2),
-            "added_amount": round(added_amount, 2),
-            "removed_amount": round(removed_amount, 2),
-            "changed_delta": round(changed_delta, 2),
-            "explained_delta": round(explained, 2),
-            "unexplained": round((total2 - total1) - explained, 2),
-            # 净变化率：账面差额 / 原价，正数是变贵
-            "net_rate": round((total2 - total1) / base, 4),
-            # 变动幅度：增+减+同项调整的绝对值 / 原价，反映「改了多少」，可能 >100%
-            "change_rate": round((added_amount + removed_amount
-                                  + sum(abs(x["delta_amount"]) for x in changed)) / base, 4),
-            "counts": {"added": len(added), "removed": len(removed),
-                       "changed": len(changed), "unchanged": unchanged,
-                       "unit_mismatch": len(unit_mismatch)},
+            "total1": float(total1), "total2": float(total2), "delta": float(ledger_delta),
+            "added_amount": float(added_amount), "removed_amount": float(removed_amount),
+            "changed_delta": float(changed_delta), "explained_delta": float(explained),
+            "pending_delta": float(pending_delta), "unexplained": float(unreconciled),
+            "net_rate": round(float(ledger_delta / base), 4) if base else None,
+            "change_rate": round(float(movement / base), 4) if base else None,
+            "counts": {"added": len(added), "removed": len(removed), "changed": len(changed),
+                       "unchanged": unchanged, "unit_mismatch": len(unit_mismatch)},
         },
         "method": {
-            "match_by": "本体概念 id 优先，缺失时用规范化名称；同概念多行按行序配对",
-            "unit_rule": "单位不一致不并入金额差，单列待人工核对",
-            "scope": "仅同一项目、同一计价口径的两版对比；不做跨公司比价",
-            "note": "差额是账面差额，不是应赔金额；不判断哪一版更合理",
+            "match_by": "同工序多行按明细名称、规格、单位及计价证据配对",
+            "unit_rule": "单位、规格或部位无法核实时，账面差额列入待复核",
+            "scope": "仅同一项目、同一计价口径的两版对比，不做跨公司比价",
+            "note": "账面差额反映明细合计变动，仍需确认工程范围与计价约定",
         },
     }
 
 
-def _reason(d_qty, d_price):
+def _reason(d_qty, d_price, d_amount, note_changed):
     parts = []
-    if abs(d_qty) > 1e-9:
-        parts.append("工程量%s" % ("增加" if d_qty > 0 else "减少"))
-    if abs(d_price) > 1e-9:
-        parts.append("单价%s" % ("上调" if d_price > 0 else "下调"))
-    return "＋".join(parts) or "金额变化"
+    if abs(d_qty) >= 1e-9:
+        parts.append("工程量增加" if d_qty > 0 else "工程量减少")
+    if abs(d_price) >= 1e-9:
+        parts.append("单价上调" if d_price > 0 else "单价下调")
+    if d_amount and not parts:
+        parts.append("合价单独变动")
+    if note_changed:
+        parts.append("备注变更")
+    return "＋".join(parts)
 
 
 def to_markdown(d):
@@ -189,13 +234,14 @@ def to_markdown(d):
         "| 行项数 | %d | %d |" % (d["v1"]["rows"], d["v2"]["rows"]),
         "| 明细合计 | %s | %s |" % (_money(s["total1"]), _money(s["total2"])),
         "",
-        "**账面差额 %s（%+.2f%%）**：增项 %s / 减项 %s / 同项调整 %s。"
-        % (_money(s["delta"]), (s["delta"] / (s["total1"] or 1)) * 100,
+        "**账面差额 %s（%s）**。增项 %s / 减项 %s / 同项调整 %s。"
+        % (_money(s["delta"]), _rate(s["net_rate"]),
            _money(s["added_amount"]), _money(s["removed_amount"]),
            _money(s["changed_delta"])),
         "",
-        "对账：增 − 减 + 调整 = %s，与账面差额 %s 相差 %s。"
-        % (_money(s["explained_delta"]), _money(s["delta"]), _money(s["unexplained"])),
+        "已核对差额 %s 元 + 待复核账面差额 %s 元 + 对账余差 %s 元 = 账面差额 %s 元。"
+        % (_money(s["explained_delta"]), _money(s.get("pending_delta")), _money(s["unexplained"]),
+           _money(s["delta"])),
         "",
     ]
     if d["added"]:
@@ -211,19 +257,32 @@ def to_markdown(d):
                          % (x["no"], x["name"], x["unit"], x["qty"], _money(x["price"]), _money(x["amount"])))
         lines.append("")
     if d["changed"]:
-        lines += ["## 同项变化", "", "| 项目 | 数量 | 单价 | 金额 | 差额 | 原因 |",
-                  "|---|---|---|---:|---:|---|"]
+        lines += ["## 同项变化", "", "| 原序号 → 新序号 | 项目 | 数量 | 单价 | 金额 | 差额 | 原因 |",
+                  "|---|---|---|---|---:|---:|---|"]
         for x in d["changed"]:
-            lines.append("| %s | %g → %g | %s → %s | %s → %s | %s | %s |"
-                         % (x["name"], x["qty1"], x["qty2"], _money(x["price1"]), _money(x["price2"]),
+            reason = x["reason"]
+            if _content(x.get("note1")) != _content(x.get("note2")):
+                notes = [str(x.get(key) or "—").replace("|", "\\|").replace("\n", " ")
+                         for key in ("note1", "note2")]
+                reason += "（%s → %s）" % tuple(notes)
+            lines.append("| %s | %s | %g → %g | %s → %s | %s → %s | %s | %s |"
+                         % (_sequence(x), x["name"], x["qty1"], x["qty2"], _money(x["price1"]), _money(x["price2"]),
                             _money(x["amount1"]), _money(x["amount2"]),
-                            ("%+.2f" % x["delta_amount"]), x["reason"]))
+                            ("%+.2f" % x["delta_amount"]), reason))
         lines.append("")
     if d["unit_mismatch"]:
-        lines += ["## 单位不一致（不并入金额差）", "", "| 项目 | 单位 | 金额 |", "|---|---|---:|"]
+        lines += ["## 计价单位待复核", "", "| 原序号 → 新序号 | 项目 | 单位 | 金额 |", "|---|---|---|---:|"]
         for x in d["unit_mismatch"]:
-            lines.append("| %s | %s → %s | %s → %s |"
-                         % (x["name"], x["unit1"], x["unit2"], _money(x["amount1"]), _money(x["amount2"])))
+            lines.append("| %s | %s | %s → %s | %s → %s |" % (
+                _sequence(x), x["name"], x["unit1"] or "未填", x["unit2"] or "未填",
+                _money(x["amount1"]), _money(x["amount2"])))
+        lines.append("")
+    if d.get("pending"):
+        lines += ["## 配对或施工范围待复核", "", "| 原版明细 | 新版明细 | 账面差额 | 核对事项 |",
+                  "|---|---|---:|---|"]
+        for x in d["pending"]:
+            lines.append("| %s | %s | %s | %s |" %
+                         (_describe(x["before"]), _describe(x["after"]), _money(x["delta_amount"]), x["reason"]))
         lines.append("")
     lines += ["---", "", "口径：%s；%s。" % (d["method"]["scope"], d["method"]["unit_rule"])]
     return "\n".join(lines) + "\n"
@@ -231,6 +290,19 @@ def to_markdown(d):
 
 def _money(x):
     return "{:,.2f}".format(float(x or 0))
+
+
+def _rate(value):
+    return "—" if value is None else f"{value:+.2%}"
+
+
+def _sequence(item):
+    return f'{item.get("no1") or "—"} → {item.get("no2") or "—"}'
+
+
+def _describe(rows):
+    return " / ".join(f'{row["no"] or "—"} {row["name"]} {row["spec"]}（{_money(row["amount"])} 元）'
+                    for row in rows) or "—"
 
 
 def to_html(d, banner="", top_html=""):
@@ -251,7 +323,7 @@ def to_html(d, banner="", top_html=""):
         for x in d["added"]:
             out.append("<tr><td class='num'>%s</td><td>%s</td><td>%s</td><td class='num'>%g</td>"
                        "<td class='num'>%s</td><td class='num'>%s</td></tr>"
-                       % (x["no"], _esc(x["name"]), _esc(x["unit"]), x["qty"],
+                       % (_esc(x["no"]), _esc(x["name"]), _esc(x["unit"]), x["qty"],
                           money(x["price"]), money(x["amount"])))
         return "".join(out)
 
@@ -262,35 +334,44 @@ def to_html(d, banner="", top_html=""):
         for x in d["removed"]:
             out.append("<tr><td class='num'>%s</td><td>%s</td><td>%s</td><td class='num'>%g</td>"
                        "<td class='num'>%s</td><td class='num'>%s</td></tr>"
-                       % (x["no"], _esc(x["name"]), _esc(x["unit"]), x["qty"],
+                       % (_esc(x["no"]), _esc(x["name"]), _esc(x["unit"]), x["qty"],
                           money(x["price"]), money(x["amount"])))
         return "".join(out)
 
     def rows_changed():
         if not d["changed"]:
-            return '<tr><td colspan="6" class="empty">无同项变化</td></tr>'
+            return '<tr><td colspan="7" class="empty">无同项变化</td></tr>'
         out = []
         for x in d["changed"]:
-            out.append("<tr><td>%s</td><td class='num'>%g → %g</td><td class='num'>%s → %s</td>"
+            reason = _esc(x["reason"])
+            if _content(x.get("note1")) != _content(x.get("note2")):
+                reason += "<br>%s → %s" % (_esc(x.get("note1") or "—"), _esc(x.get("note2") or "—"))
+            out.append("<tr><td>%s</td><td>%s</td><td class='num'>%g → %g</td><td class='num'>%s → %s</td>"
                        "<td class='num'>%s → %s</td><td class='num %s'>%+.2f</td><td>%s</td></tr>"
-                       % (_esc(x["name"]), x["qty1"], x["qty2"], money(x["price1"]), money(x["price2"]),
+                       % (_esc(_sequence(x)), _esc(x["name"]), x["qty1"], x["qty2"], money(x["price1"]), money(x["price2"]),
                           money(x["amount1"]), money(x["amount2"]), diff_cls(x["delta_amount"]),
-                          x["delta_amount"], _esc(x["reason"])))
+                          x["delta_amount"], reason))
         return "".join(out)
 
     def rows_unit():
         if not d["unit_mismatch"]:
             return ""
-        out = ["<h2>单位不一致（不并入金额差）</h2>",
-               "<table><thead><tr><th>项目</th><th>单位</th><th class='num'>金额</th></tr></thead><tbody>"]
+        out = ["<h2>计价单位待复核</h2>",
+               "<table><thead><tr><th>原序号 → 新序号</th><th>项目</th><th>单位</th><th class='num'>金额</th></tr></thead><tbody>"]
         for x in d["unit_mismatch"]:
-            out.append("<tr><td>%s</td><td>%s → %s</td><td class='num'>%s → %s</td></tr>"
-                       % (_esc(x["name"]), _esc(x["unit1"]), _esc(x["unit2"]),
+            out.append("<tr><td>%s</td><td>%s</td><td>%s → %s</td><td class='num'>%s → %s</td></tr>"
+                       % (_esc(_sequence(x)), _esc(x["name"]), _esc(x["unit1"] or "未填"), _esc(x["unit2"] or "未填"),
                           money(x["amount1"]), money(x["amount2"])))
         out.append("</tbody></table>")
         return "".join(out)
 
-    ok = abs(s["unexplained"]) < 0.01
+    review_count = len(d["unit_mismatch"]) + len(d.get("pending", []))
+    pending_rows = "".join("<tr><td>%s</td><td>%s</td><td class='num'>%s</td><td>%s</td></tr>" %
+                           (_esc(_describe(x["before"])), _esc(_describe(x["after"])),
+                            money(x["delta_amount"]), _esc(x["reason"])) for x in d.get("pending", []))
+    pending_table = ("<h2>配对或施工范围待复核</h2><table><thead><tr><th>原版明细</th>"
+                     "<th>新版明细</th><th>账面差额</th><th>核对事项</th></tr></thead>"
+                     f"<tbody>{pending_rows}</tbody></table>") if pending_rows else ""
     banner_html = ('<div class="banner">%s</div>' % _esc(banner)) if banner else ""
 
     return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -345,9 +426,9 @@ td.empty{color:var(--faint);text-align:center;padding:14px}
   <div class="stat"><div class="k">同项调整</div><div class="v">%(chg)s</div></div>
 </div>
 <div class="recon">
-对账：增项 <b>%(add)s</b> − 减项 <b>%(rem)s</b> + 同项调整 <b>%(chg)s</b> = <b>%(expl)s</b>，
-与账面差额 <b>%(delta)s</b> %(oktxt)s
+已核对差额 <b>%(expl)s</b> + 待复核账面差额 <b>%(pending)s</b> + 对账余差 <b>%(residual)s</b> = 账面差额 <b>%(delta)s</b> 元。
 <span class="tag">增 %(cn_add)d · 减 %(cn_rem)d · 改 %(cn_chg)d · 未变 %(cn_same)d</span>
+%(review)s
 </div>
 
 <h2>增项（原版没有、新版有）</h2>
@@ -359,9 +440,10 @@ td.empty{color:var(--faint);text-align:center;padding:14px}
 <th class="num">单价</th><th class="num">金额</th></tr></thead><tbody>%(rows_rem)s</tbody></table>
 
 <h2>同项变化</h2>
-<table><thead><tr><th>项目</th><th class="num">数量</th><th class="num">单价</th>
+<table><thead><tr><th>原序号 → 新序号</th><th>项目</th><th class="num">数量</th><th class="num">单价</th>
 <th class="num">金额</th><th class="num">差额</th><th>原因</th></tr></thead><tbody>%(rows_chg)s</tbody></table>
 %(rows_unit)s
+%(pending_table)s
 
 <div class="foot">
 口径：%(scope)s。%(unit_rule)s。配对方式：%(match_by)s。<br>
@@ -375,15 +457,16 @@ td.empty{color:var(--faint);text-align:center;padding:14px}
         "t1": money(s["total1"]), "t2": money(s["total2"]),
         "banner": banner_html, "top": top_html,
         "dcls": diff_cls(s["delta"]),
-        "delta": ("%+.2f" % s["delta"]), "net": ("%+.2f%%" % (s["net_rate"] * 100)),
+        "delta": ("%+.2f" % s["delta"]), "net": _rate(s["net_rate"]),
         "add": money(s["added_amount"]), "rem": money(s["removed_amount"]),
         "chg": money(s["changed_delta"]),
         "expl": money(s["explained_delta"]),
-        "oktxt": "一致（差 <b>0.00</b>）" if ok else
-                 ("<b style='color:#B33A2B'>不一致：差 %s</b>" % money(s["unexplained"])),
+        "pending": money(s.get("pending_delta")), "residual": money(s["unexplained"]),
+        "review": (f'<p>仍有 {review_count} 组明细需要人工确认。</p>' if review_count else "") +
+                  ('<p>请核对明细合计与逐行金额的取整方式。</p>' if s["unexplained"] else ""),
         "cn_add": c["added"], "cn_rem": c["removed"], "cn_chg": c["changed"], "cn_same": c["unchanged"],
         "rows_add": rows_added(), "rows_rem": rows_removed(), "rows_chg": rows_changed(),
-        "rows_unit": rows_unit(),
+        "rows_unit": rows_unit(), "pending_table": pending_table,
         "scope": _esc(d["method"]["scope"]), "unit_rule": _esc(d["method"]["unit_rule"]),
         "match_by": _esc(d["method"]["match_by"]),
     }
