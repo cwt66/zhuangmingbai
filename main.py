@@ -13,6 +13,7 @@ import csv
 import html as html_mod
 import io
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -52,6 +53,7 @@ import time as _time_mod  # noqa: E402
 fmt_money = pipeline.fmt_money
 
 app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.1")
+logger = logging.getLogger(__name__)
 
 _METRICS_START = _time_mod.time()
 _METRICS = {"requests_total": 0, "errors_total": 0, "audit_runs": 0, "clearance_runs": 0, "latency_ms_sum": 0.0}
@@ -163,11 +165,11 @@ PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
   <div class="grid">
     <div class="card">
       <h2>上传报价单</h2>
-      <p>当前支持 CSV / Excel（多 sheet 自动选主表）行项（项目名称 / 规格工艺 / 单位 / 数量 / 单价 / 合价）。
-      照片与 PDF 由感知层解析并过 critic 校对后进入本引擎。</p>
+      <p>支持 CSV 和 XLSX。请将每家公司的完整报价明细放在一张工作表，保留项目名称、单位、数量、单价和合价。
+      照片与 PDF 请走下方的感知校对入口。</p>
       <form action="/audit" method="post" enctype="multipart/form-data">
         <div class="drop">
-          <input type="file" name="files" accept=".csv" multiple required>
+          <input type="file" name="files" accept=".csv,.xlsx" multiple required>
         </div>
         <div class="meta" style="display:flex;gap:16px;flex-wrap:wrap;margin:10px 0 4px">
           <label>模板
@@ -187,7 +189,7 @@ PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
         你的单据只报基础工程，就不该按全包口径要求它。</div>
         <button class="btn" type="submit">开始审计</button>
         <button class="btn ghost" type="submit" formaction="/audit.xlsx">下载 Excel（可审计工作簿）</button>
-        <div class="meta">2–4 份，单份 ≤ 4MB，UTF-8 编码（可带 BOM）</div>
+        <div class="meta">选 2–4 份报价，单份不超过 4 MB。CSV 建议用 UTF-8 编码。</div>
       </form>
       <p style="margin-top:26px">没有单据？<a href="/demo">用三家样例跑一次</a>　·　<a href="/clearance">多单工程清标</a>　·　<a href="/real">真实单据实测</a>　·　<a href="/review">解析校对台</a>　·　<a href="/ledger">可信账本</a></p>
     </div>
@@ -301,16 +303,22 @@ def _gate_banner(quotes, res, onto, templates, rules, coverage, template_key, sc
 
 
 def _audit(paths, template_key="old_house", scope="full"):
-    """paths: [(label, csv_path)] -> (html, res, quotes)"""
+    """paths: [(label, quote_path)] -> (html, res, quotes)"""
     onto, templates, rules, coverage = _load_rules()
     # 解析之前先守门：合同/无关文档连解析都不该开始。否则用户看到的是
     # 「没找到『项目名称』列」这种内部字段名，而不是「这不是报价单」。
     for lb, p in paths:
+        if os.path.splitext(p)[1].lower() == ".xlsx":
+            continue
         ok_f, info_f = doc_gate.gate_file(p, lb)
         if not ok_f:
             raise WrongDocTypeError(info_f["message"])
-    quotes = [pipeline.build_line_index(pipeline.load_quote(p, lb), onto) for lb, p in paths]
-    for q in quotes:
+    quotes = []
+    for lb, p in paths:
+        if os.path.splitext(p)[1].lower() == ".xlsx":
+            quotes.append(clearance_mod.load_structured_quote(p, lb, onto))
+            continue
+        q = pipeline.build_line_index(pipeline.load_quote(p, lb), onto)
         if not q["rows"]:
             raise EmptyRowsError("《%s》没有解析到任何行项，请检查表头是否为 "
                                  "项目名称/规格工艺/单位/数量/单价/合价。" % q["label"])
@@ -321,6 +329,7 @@ def _audit(paths, template_key="old_house", scope="full"):
         if not ok:
             raise WrongDocTypeError(info["message"])
         q["doc_gate"] = info
+        quotes.append(q)
     res = pipeline.audit(quotes, onto, templates, rules, coverage,
                          template_key=template_key, scope=scope)
     html = pipeline.build_html(quotes, res)
@@ -881,42 +890,13 @@ async def audit_xlsx(request: Request, files: List[UploadFile] = File(default=No
     ok, _ = _rate_ok(request, "xlsx")
     if not ok:
         return _err("请求过于频繁", "每个来源每分钟最多 60 次导出。", 429)
-    if not files or len(files) < 2:
-        return _err("至少需要 2 份报价单", "单份单据无法做跨单对齐。")
-    if len(files) > MAX_FILES:
-        return _err("最多 4 份", "一次最多比较 4 家。")
-    tmpdir = tempfile.mkdtemp(prefix="zmb_xlsx_")
-    paths = []
     try:
-        for i, f in enumerate(files, start=1):
-            raw = await f.read()
-            if not raw.strip():
-                return _err("空文件", "《%s》是空文件。" % (f.filename or i))
-            if len(raw) > MAX_BYTES:
-                return _err("文件过大", "《%s》超过 4MB。" % (f.filename or i))
-            dst = os.path.join(tmpdir, "quote_%d.csv" % i)
-            with open(dst, "wb") as w:
-                w.write(raw)
-            paths.append((_label_from_name(f.filename or "报价%d" % i), dst))
-        return _xlsx_response(paths, template_key, scope)
-    except WrongDocTypeError as e:
-        return _err("文档类型不符", str(e), 400)
-    except pipeline.HeaderMismatchError as e:
-        return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
-    except EmptyRowsError as e:
-        return _err("没有解析到行项", str(e), 400)
-    except Exception as e:  # noqa: BLE001
-        return _err("导出失败", str(e), 500)
-    finally:
-        for _, p in paths:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmpdir)
-        except OSError:
-            pass
+        return await _read_audit_uploads(files, template_key, scope, _xlsx_response)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
+    except Exception:
+        logger.exception("Audit workbook export failed")
+        return _err("导出失败", "暂时无法生成工作簿，请重新上传报价单。", 500)
 
 
 @app.get("/inquiry", response_class=HTMLResponse)
@@ -1029,27 +1009,27 @@ FOLLOWUP_FORM_CSS = """
 """
 
 
-class FollowupInputError(ValueError):
+class QuoteUploadError(ValueError):
     def __init__(self, title, detail):
         super().__init__(detail)
         self.title = title
 
 
-def _followup_context(template_key, scope):
+def _quote_upload_context(template_key, scope):
     if template_key not in ("old_house", "new_house"):
-        raise FollowupInputError("模板不合法", "请选择老房翻新或新房毛坯。")
+        raise QuoteUploadError("模板不合法", "请选择老房翻新或新房毛坯。")
     if scope not in ("full", "base"):
-        raise FollowupInputError("报价范围不合法", "请选择全包或基础施工。")
+        raise QuoteUploadError("报价范围不合法", "请选择全包或基础施工。")
 
 
-def _followup_input_error(error):
+def _quote_upload_error(error):
     return _err(error.title, html_mod.escape(str(error)), 400)
 
 
 def _verify_quote_reference(actual, supplied):
     supplied = supplied.strip().lower()
     if supplied and supplied != actual:
-        raise FollowupInputError("原版核对编号不符", "请核对原版报价单、户型模板和报价范围。")
+        raise QuoteUploadError("原版核对编号不符", "请核对原版报价单、户型模板和报价范围。")
 
 
 def _audit_followup_inputs(paths, labels, template_key, scope):
@@ -1063,28 +1043,43 @@ def _audit_followup_inputs(paths, labels, template_key, scope):
 
 
 async def _read_followup_inputs(files, count, template_key, scope):
-    _followup_context(template_key, scope)
+    _quote_upload_context(template_key, scope)
     reader = partial(_audit_followup_inputs, template_key=template_key, scope=scope)
     return await _read_quote_uploads(files, count, reader)
 
 
-async def _read_quote_uploads(files, count, reader):
-    if not files or len(files) != count:
+async def _read_audit_uploads(files, template_key, scope, reader):
+    _quote_upload_context(template_key, scope)
+
+    def read(paths, labels):
+        if len(set(labels)) != len(labels):
+            raise QuoteUploadError("报价名称重复", "请使用开头不同的文件名区分各份报价单。")
+        return reader(list(zip(labels, paths, strict=True)), template_key, scope)
+
+    return await _read_quote_uploads(files, MIN_FILES, read, max_count=MAX_FILES)
+
+
+async def _read_quote_uploads(files, count, reader, *, max_count=None):
+    uploaded_count = len(files or ())
+    if max_count is not None:
+        if not count <= uploaded_count <= max_count:
+            raise QuoteUploadError(f"需要 {count}–{max_count} 份报价", "请选择各家公司的 CSV 或 XLSX 报价单。")
+    elif uploaded_count != count:
         if count == 2:
-            raise FollowupInputError("需要两份报价", "请分别上传原版和报价方回复的新版。")
-        raise FollowupInputError("需要一份原版报价", "请选择要向该报价方问询的原版。")
-    with tempfile.TemporaryDirectory(prefix="zmb_followup_") as tmp:
+            raise QuoteUploadError("需要两份报价", "请分别上传原版和报价方回复的新版。")
+        raise QuoteUploadError("需要一份原版报价", "请选择要向该报价方问询的原版。")
+    with tempfile.TemporaryDirectory(prefix="zmb_upload_") as tmp:
         paths, labels = [], []
         for i, uploaded in enumerate(files, start=1):
             label = _label_from_name(uploaded.filename or f"第{i}份报价")
             raw = await uploaded.read(MAX_BYTES + 1)
             if not raw.strip():
-                raise FollowupInputError("空文件", f"《{label}》是空文件。")
+                raise QuoteUploadError("空文件", f"《{label}》是空文件。")
             if len(raw) > MAX_BYTES:
-                raise FollowupInputError("文件过大", f"《{label}》超过 4MB。")
+                raise QuoteUploadError("文件过大", f"《{label}》超过 4MB。")
             ext = os.path.splitext(uploaded.filename or "")[1].lower()
             if ext not in (".csv", ".xlsx"):
-                raise FollowupInputError("文档类型不符", "请选择 CSV 或 XLSX 报价单。")
+                raise QuoteUploadError("文档类型不符", "请选择 CSV 或 XLSX 报价单。")
             path = os.path.join(tmp, f"v{i}{ext}")
             with open(path, "wb") as f:
                 f.write(raw)
@@ -1092,12 +1087,16 @@ async def _read_quote_uploads(files, count, reader):
             labels.append(label)
         try:
             return await run_in_threadpool(reader, paths, labels)
-        except clearance_mod.InvalidQuoteDocument as e:
-            raise FollowupInputError("文档类型不符", str(e)) from e
+        except QuoteUploadError:
+            raise
+        except (clearance_mod.InvalidQuoteDocument, WrongDocTypeError) as e:
+            raise QuoteUploadError("文档类型不符", str(e)) from e
         except pipeline.HeaderMismatchError as e:
-            raise FollowupInputError("表头不符", str(e)) from e
+            raise QuoteUploadError("表头不符", str(e)) from e
+        except EmptyRowsError as e:
+            raise QuoteUploadError("没有解析到行项", str(e)) from e
         except ValueError as e:
-            raise FollowupInputError("报价单无法解析", str(e)) from e
+            raise QuoteUploadError("报价单无法解析", str(e)) from e
 
 
 def _followup_link(path, template_key, scope, reference=""):
@@ -1111,9 +1110,9 @@ def _followup_link(path, template_key, scope, reference=""):
 @app.get("/followup/request", response_class=HTMLResponse)
 def followup_request_page(template_key: str = "old_house", scope: str = "full", reference: str = ""):
     try:
-        _followup_context(template_key, scope)
-    except FollowupInputError as e:
-        return _followup_input_error(e)
+        _quote_upload_context(template_key, scope)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
     form = _followup_form(template_key, scope, original_only=True, reference=reference)
     selected = (f'<p>已选清标记录 <code>{html_mod.escape(reference)}</code>。请重新上传该报价方的原版。</p>'
                 if reference else "")
@@ -1135,8 +1134,8 @@ async def followup_request_submit(files: List[UploadFile] = File(default=None),
         [(quote, report)] = await _read_followup_inputs(files, 1, template_key, scope)
         inquiry = inquiry_mod.build(quote, report)
         _verify_quote_reference(inquiry["meta"]["quote_reference"], reference)
-    except FollowupInputError as e:
-        return _followup_input_error(e)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
     url = _followup_link("/followup", template_key, scope, inquiry["meta"]["quote_reference"])
     actions = f'<p class="no-print">可用浏览器打印功能保存问询单。收到回复后，<a href="{url}">上传同一家新版</a>。</p>'
     return HTMLResponse(inquiry_mod.to_html(inquiry, top_html=actions), headers={"Cache-Control": "no-store"})
@@ -1145,9 +1144,9 @@ async def followup_request_submit(files: List[UploadFile] = File(default=None),
 @app.get("/followup", response_class=HTMLResponse)
 def followup_page(template_key: str = "old_house", scope: str = "full", reference: str = ""):
     try:
-        _followup_context(template_key, scope)
-    except FollowupInputError as e:
-        return _followup_input_error(e)
+        _quote_upload_context(template_key, scope)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
     form = FOLLOWUP_FORM_CSS + _followup_form(template_key, scope, reference=reference)
     if reference:
         return _clearance_page(f"""
@@ -1177,8 +1176,8 @@ async def followup_upload(files: List[UploadFile] = File(default=None),
         inquiry = inquiry_mod.build(q1, r1)
         reference = reference.strip().lower()
         _verify_quote_reference(inquiry["meta"]["quote_reference"], reference)
-    except FollowupInputError as e:
-        return _followup_input_error(e)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
     result = followup_mod.check(inquiry, q2, r2, before_res=r1)
     form = FOLLOWUP_FORM_CSS + _followup_form(template_key, scope, reference=reference)
     return HTMLResponse(followup_mod.to_html(result, top_html=form), headers={"Cache-Control": "no-store"})
@@ -1229,8 +1228,8 @@ def diff_page():
 async def diff_upload(files: List[UploadFile] = File(default=None)):
     try:
         result = await _read_quote_uploads(files, 2, _compare_diff_inputs)
-    except FollowupInputError as e:
-        return _followup_input_error(e)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
     return HTMLResponse(diff_mod.to_html(result, top_html=DIFF_FORM), headers={"Cache-Control": "no-store"})
 
 
@@ -1319,14 +1318,16 @@ async def perceive_run(request: Request, file: UploadFile = File(default=None),
         try:
             rows, meta, report = perception.perceive(todo.name, provider=provider)
         except perception.PerceptionError as e:
-            hint = "" if structured else (
+            if structured:
+                return _err("表格未进入审计", html_mod.escape(str(e)), 400)
+            hint = (
                 "<br><br>照片识别需要开通服务，二选一：<br>"
                 "① 华为云控制台开通「文字识别 OCR → 表格识别」（2 分钟，无需新 Key）<br>"
                 "② ModelArts Studio 领免费额度并创建 API Key（<code>MAAS_API_KEY</code>）<br>"
                 "如果手上有装企发的 PDF/Excel，直接上传那个更快也更准。")
             return _err("感知层未能完成识别", "%s%s<br><br>"
                         "失败不等于「这张单据没问题」——因此不输出任何审计结论。"
-                        % (e, hint), 503)
+                        % (html_mod.escape(str(e)), hint), 503)
         if not rows:
             return _err("没有识别出行项", "识别成功但行项为空，请检查图片是否清晰、是否是报价表。", 400)
         if meta.get("provider") == "vision" and (report.get("review_ratio") or 0) > 0.35:
@@ -1390,53 +1391,23 @@ async def perceive_run(request: Request, file: UploadFile = File(default=None),
 async def audit(request: Request, files: List[UploadFile] = File(default=None),
                 template_key: str = Form(default="old_house"),
                 scope: str = Form(default="full")):
-    ok, remain = _rate_ok(request)
+    ok, _ = _rate_ok(request)
     if not ok:
         return _err("请求过于频繁", "每个来源每分钟最多 60 次审计。请稍后再试。", 429)
-    if not files:
-        return _err("没有收到文件", "请选择 2–4 份 CSV 报价单。")
-    if len(files) < MIN_FILES:
-        return _err("至少需要 2 份报价单",
-                    "单份单据无法做跨单对齐——「漏项」和「重复」都是相对的。请再上传至少 1 份。")
-    if len(files) > MAX_FILES:
-        return _err("最多 4 份", "一次最多比较 4 家，超过请分批。")
 
-    tmp = tempfile.mkdtemp(prefix="zmb_")
-    paths = []
-    try:
-        for i, f in enumerate(files, start=1):
-            raw = await f.read()
-            if len(raw) > MAX_BYTES:
-                return _err("文件过大", "《%s》超过 4MB。" % (f.filename or i))
-            if not raw.strip():
-                return _err("空文件", "《%s》是空文件。" % (f.filename or i))
-            dst = os.path.join(tmp, "quote_%d.csv" % i)
-            with open(dst, "wb") as w:
-                w.write(raw)
-            paths.append((_label_from_name(f.filename or "报价%d" % i), dst))
+    def render(paths, template_key, scope):
         html, res, quotes = _audit(paths, template_key=template_key, scope=scope)
         aid = _persist(quotes, res, source="upload",
                        docs=[f.filename or "quote_%d" % (i + 1) for i, f in enumerate(files)])
-        html = _decorate(html, quotes, res, aid, "上传单据")
-        return HTMLResponse(html)
-    except WrongDocTypeError as e:
-        return _err("文档类型不符", str(e), 400)
-    except pipeline.HeaderMismatchError as e:
-        return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
-    except EmptyRowsError as e:
-        return _err("没有解析到行项", str(e), 400)
-    except Exception as e:  # noqa: BLE001
-        return _err("审计失败", "解析或计算过程中出错：%s" % e, 500)
-    finally:
-        for _, p in paths:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmp)
-        except OSError:
-            pass
+        return HTMLResponse(_decorate(html, quotes, res, aid, "上传单据"))
+
+    try:
+        return await _read_audit_uploads(files, template_key, scope, render)
+    except QuoteUploadError as e:
+        return _quote_upload_error(e)
+    except Exception:
+        logger.exception("Audit report generation failed")
+        return _err("审计失败", "暂时无法生成报告，请重新上传报价单。", 500)
 
 
 @app.get("/review", response_class=HTMLResponse)
@@ -1569,19 +1540,8 @@ async def api_audit(request: Request, files: List[UploadFile] = File(default=Non
     ok, _ = _rate_ok(request, "api")
     if not ok:
         return JSONResponse({"error": "rate limited"}, status_code=429)
-    if not files or len(files) < 2:
-        return JSONResponse({"error": "need at least 2 files"}, status_code=400)
-    tmp = tempfile.mkdtemp(prefix="zmb_api_")
-    paths = []
-    try:
-        for i, f in enumerate(files, start=1):
-            raw = await f.read()
-            if not raw.strip() or len(raw) > MAX_BYTES:
-                return JSONResponse({"error": "empty or too large: %s" % f.filename}, status_code=400)
-            dst = os.path.join(tmp, "q%d.csv" % i)
-            with open(dst, "wb") as w:
-                w.write(raw)
-            paths.append((_label_from_name(f.filename or "quote_%d" % i), dst))
+
+    def summarize(paths, template_key, scope):
         _, res, quotes = _audit(paths, template_key=template_key, scope=scope)
         aid = _persist(quotes, res, source="api")
         facts = llm_mod.build_facts(quotes, res)
@@ -1591,18 +1551,14 @@ async def api_audit(request: Request, files: List[UploadFile] = File(default=Non
             "documents": facts["documents"],
             "ai": llm_mod.get_client().explain(facts, cache=cache_mod.get_cache()),
         })
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse({"error": str(e)}, status_code=500)
-    finally:
-        for _, p in paths:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tmp)
-        except OSError:
-            pass
+
+    try:
+        return await _read_audit_uploads(files, template_key, scope, summarize)
+    except QuoteUploadError as e:
+        return JSONResponse({"error": str(e), "title": e.title}, status_code=400)
+    except Exception:
+        logger.exception("Audit API failed")
+        return JSONResponse({"error": "暂时无法生成报告，请重新上传报价单。"}, status_code=500)
 
 
 @app.get("/metrics")

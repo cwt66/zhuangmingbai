@@ -33,12 +33,15 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
+import posixpath
 import re
 import urllib.error
 import urllib.request
 import zipfile
 from datetime import datetime, timezone
+from xml.etree import ElementTree as ET
 
 # 标准列。注意：真实单据列名千差万别，靠 HEADER_ALIASES 映射，不靠位置
 COLUMNS = ["序号", "项目名称", "规格工艺", "单位", "数量", "单价", "合价", "备注"]
@@ -198,50 +201,115 @@ def _ocr_table_parse(image_bytes, ak, sk, region):
     return rows, {"provider": "ocr_table", "via": "tables"}
 
 
+def _xlsx_text(element):
+    if element is None:
+        return ""
+    return "".join(node.text or "" for node in
+                   element.findall("{*}t") + element.findall("{*}r/{*}t"))
+
+
 def _xlsx_sheet_xml(z, path, shared):
-    xml = z.read(path).decode("utf-8", "ignore")
-    out = []
-    for row in re.findall(r"<row[^>]*>(.*?)</row>", xml, re.S):
+    rows, unresolved = [], {}
+    sheet = ET.fromstring(z.read(path))
+    for row in sheet.findall("{*}sheetData/{*}row"):
         cells = {}
-        for c in re.findall(r"<c([^>]*)>(.*?)</c>", row, re.S):
-            attrs, inner = c
-            ref = re.search(r'r="([A-Z]+)(\d+)"', attrs)
+        has_error = False
+        for cell in row.findall("{*}c"):
+            coordinate = cell.get("r", "")
+            ref = re.fullmatch(r"([A-Z]+)\d+", coordinate)
             if not ref:
                 continue
             col = ref.group(1)
-            v = re.search(r"<v>(.*?)</v>", inner, re.S)
-            txt = v.group(1) if v else "".join(re.findall(r"<t[^>]*>(.*?)</t>", inner, re.S))
-            if 't="s"' in attrs and txt.isdigit() and int(txt) < len(shared):
-                txt = shared[int(txt)]
-            cells[col] = _unescape(txt)
-        if cells:
-            out.append(cells)
-    return out
+            kind = cell.get("t")
+            value = cell.findtext("{*}v", "").strip()
+            if kind == "s":
+                try:
+                    value = shared[int(value)] if value else ""
+                except (IndexError, ValueError) as e:
+                    raise PerceptionError("Excel 的共享文本索引无效，请在表格软件中打开并另存后重试。") from e
+            elif kind == "inlineStr":
+                value = _xlsx_text(cell.find("{*}is")).strip()
+            if kind == "e" or (cell.find("{*}f") is not None and _num(value) is None):
+                unresolved[len(rows), col] = coordinate
+                has_error = True
+            cells[col] = value
+        if has_error or any(cells.values()):
+            rows.append(cells)
+    return rows, unresolved
+
+
+def _xlsx_sheet_paths(z):
+    names = set(z.namelist())
+    if {"xl/workbook.xml", "xl/_rels/workbook.xml.rels"} <= names:
+        relationships = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        targets = {
+            rel.get("Id"): rel.get("Target", "")
+            for rel in relationships
+            if rel.get("Type", "").endswith("/worksheet") and rel.get("TargetMode") != "External"
+        }
+        book = ET.fromstring(z.read("xl/workbook.xml"))
+        sheets = []
+        for sheet in book.findall("{*}sheets/{*}sheet"):
+            sheet_id = next((v for k, v in sheet.attrib.items() if k.endswith("}id")), None)
+            if sheet_id in targets:
+                target = targets[sheet_id]
+                path = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
+                sheets.append((sheet.get("name") or path, path))
+        if sheets:
+            return sheets
+    # 兼容只打包了工作表的识别服务产物。
+    paths = sorted(p for p in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", p))
+    return [(posixpath.basename(p), p) for p in paths]
+
+
+def _xlsx_quote_evidence(rows, unresolved):
+    header, columns = detect_header(rows)
+    if header is None:
+        return False, None
+    numeric = [columns[k] for k in ("数量", "单价", "合价") if k in columns]
+    plausible = "数量" in columns and ("单价" in columns or "合价" in columns)
+    has_values, first_unresolved = False, None
+    for index in range(header + 1, len(rows)):
+        row = rows[index]
+        if not row.get(columns["项目名称"]):
+            continue
+        for col in numeric:
+            has_values |= _num(row.get(col)) is not None
+            first_unresolved = first_unresolved or unresolved.get((index, col))
+    return plausible and (has_values or first_unresolved is not None), first_unresolved
 
 
 def _xlsx_to_rows(blob):
-    """标准库解析 xlsx（sharedStrings + 多 sheet），不引入 openpyxl。
-
-    真实报价单经常是「主表 + 主材表 + 说明」多 sheet。旧实现只读 sheet1，
-    主表在第二个 sheet 时会直接报「没有行项」。这里解析所有 worksheet，
-    选**非空行最多**的那张——不合并，避免把说明/汇总混进工序。
-    """
-    z = zipfile.ZipFile(io.BytesIO(blob))
-    shared = []
-    if "xl/sharedStrings.xml" in z.namelist():
-        xml = z.read("xl/sharedStrings.xml").decode("utf-8", "ignore")
-        for si in re.findall(r"<si>(.*?)</si>", xml, re.S):
-            shared.append("".join(re.findall(r"<t[^>]*>(.*?)</t>", si, re.S)))
-    paths = []
-    for n in z.namelist():
-        m = re.match(r"xl/worksheets/sheet(\d+)\.xml$", n)
-        if m:
-            paths.append((int(m.group(1)), n))
-    paths.sort()
-    if not paths:
-        raise PerceptionError("xlsx 里没有 worksheet，文件可能损坏或不是标准 Excel。")
-    candidates = [_xlsx_sheet_xml(z, p, shared) for _, p in paths]
-    return max(candidates, key=lambda rows: sum(1 for r in rows if any(v != "" for v in r.values())))
+    """多工作表时凭报价表头和量价证据选表，有多张明细时停止并要求核对。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob)) as workbook:
+            parts = workbook.infolist()
+            if any(info.flag_bits & 1 for info in parts):
+                raise PerceptionError("Excel 工作簿已加密，请另存一份可读取的报价明细后重新上传。")
+            if sum(info.file_size for info in parts) > 32 * 1024 * 1024:
+                raise PerceptionError("Excel 解包后超过 32MB，请另存仅含报价明细的工作簿。")
+            sheets = _xlsx_sheet_paths(workbook)
+            shared = []
+            if "xl/sharedStrings.xml" in workbook.namelist():
+                strings = ET.fromstring(workbook.read("xl/sharedStrings.xml"))
+                shared = [_xlsx_text(si).strip() for si in strings.findall("{*}si")]
+            candidates = []
+            for name, path in sheets:
+                rows, unresolved = _xlsx_sheet_xml(workbook, path, shared)
+                plausible, cell = _xlsx_quote_evidence(rows, unresolved)
+                if plausible or len(sheets) == 1:
+                    candidates.append((name, rows, cell))
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, NotImplementedError) as e:
+        raise PerceptionError("无法解析为 XLSX 报价单，请在 Excel 或 WPS 中另存为 .xlsx 后重试。") from e
+    if not candidates:
+        raise PerceptionError("没有找到含报价表头和量价明细的工作表，请保留完整报价明细后重新上传。")
+    if len(candidates) > 1:
+        names = "、".join("「%s」" % name for name, _, _ in candidates)
+        raise PerceptionError(f"发现多张报价明细表（{names}）。请确认审计范围，将本次范围内的完整明细合并到一张表后重新上传。")
+    name, rows, unresolved = candidates[0]
+    if unresolved:
+        raise PerceptionError(f"工作表「{name}」的 {unresolved} 缺少可用计算值。请用 Excel 或 WPS 重新计算并保存，或核实后粘贴为数值。")
+    return rows
 
 
 def _ocr_tables_to_rows(tables):
@@ -267,11 +335,6 @@ def _col_letter(i):
         i, rem = divmod(i - 1, 26)
         s = chr(65 + rem) + s
     return s
-
-
-def _unescape(s):
-    return (s.replace("&amp;", "&").replace("&lt;", "<")
-             .replace("&gt;", ">").replace("&quot;", '"').strip())
 
 
 def _mock_parse(image_bytes, mime):
@@ -541,7 +604,7 @@ def _file_parse(path):
         raise PerceptionError("不支持的文件类型：%s（支持 csv/tsv/xlsx/pdf，图片请用 maas 或 ocr_table）"
                               % (ext or "无扩展名"))
     if not grid:
-        raise PerceptionError("文件里没有可解析的内容：%s" % path)
+        raise PerceptionError("文件里没有可解析的内容，请检查是否包含完整报价明细。")
     return grid, {"provider": "file", "kind": kind, "needs_ai": False}
 
 
@@ -566,10 +629,20 @@ def _num(v):
     if v is None:
         return None
     if isinstance(v, (int, float)):
-        return float(v)
+        return float(v) if math.isfinite(v) else None
     s = str(v).replace(",", "").replace("，", "").replace("元", "").strip()
+    s = re.sub(r"[－−—–﹣―]", "-", s)
+    try:
+        number = float(s)
+    except ValueError:
+        pass
+    else:
+        return number if math.isfinite(number) else None
     m = re.search(r"-?\d+(?:\.\d+)?", s)
-    return float(m.group()) if m else None
+    if not m:
+        return None
+    number = float(m.group())
+    return number if math.isfinite(number) else None
 
 
 def _next_col(letter):
@@ -708,6 +781,8 @@ def perceive(image_path, provider=None, **kw):
     if provider == "file":
         grid, meta = _file_parse(image_path)
         rows, report = rows_to_quote(grid)
+        if meta["kind"] == "xlsx" and not {"数量", "合价"} <= report["mapped_columns"].keys():
+            raise PerceptionError("Excel 工作表缺少可识别的数量或合价列，请检查表头和报价金额后重新上传。")
         return rows, meta, report
 
     if provider == "vision":

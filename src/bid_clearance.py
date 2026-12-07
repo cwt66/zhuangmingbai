@@ -28,7 +28,6 @@ import os
 import statistics
 import sys
 import tempfile
-import zipfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -405,13 +404,13 @@ class InvalidQuoteDocument(ValueError):
 
 
 def load_structured_quote(path, label, onto):
-    """清标和两版复核共用同一份 CSV/XLSX 归一化及守门判据。"""
+    """清标、审计和两版复核共用 XLSX 归一化及守门判据。"""
     path = Path(path)
     if path.suffix.lower() == ".xlsx":
         try:
             rows, _, _ = perception.perceive(str(path), provider="file")
-        except (perception.PerceptionError, zipfile.BadZipFile, KeyError) as e:
-            raise ValueError(f"《{label}》无法解析为 XLSX 报价单") from e
+        except perception.PerceptionError as e:
+            raise ValueError(f"《{label}》未进入审计。{e}") from e
         with tempfile.TemporaryDirectory(prefix="zmb_quote_parse_") as tmp:
             csv_path = Path(tmp) / "quote.csv"
             perception.write_csv(rows, csv_path)
@@ -429,6 +428,7 @@ def load_structured_quote(path, label, onto):
     ok, info = gate(quote["rows"], label)
     if not ok:
         raise InvalidQuoteDocument(info["message"])
+    quote["doc_gate"] = info
     return pipeline.build_line_index(quote, onto)
 
 

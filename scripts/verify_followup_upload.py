@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""上传链路判据：/followup 的两版上传，每个拒绝分支都要给出**正确的理由**。
+"""比较、导出和落实核对的上传判据，逐项核对报告或拒绝理由。
 
 为什么要单独一个脚本：`src/followup.py --self-test` 测的是判定逻辑，测不到
 FastAPI 的上传处理。而「返回 400」不等于「正确拒绝」——如果所有错误都被
@@ -17,6 +17,10 @@ import json
 import os
 import re
 import sys
+import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -37,14 +41,45 @@ def _body(resp):
     return resp.body.decode("utf-8")
 
 
-def _book(data):
+def _export_has_fingerprint(body, fingerprint):
+    with zipfile.ZipFile(io.BytesIO(body)) as book:
+        return fingerprint.encode() in book.read("xl/worksheets/sheet6.xml")
+
+
+def _book(data, *, second_detail=False):
     from src.xlsx import write_xlsx
 
     rows = list(csv.reader(io.StringIO(data.decode("utf-8-sig"))))
     output = io.BytesIO()
-    write_xlsx(output, [("说明", [["样例说明"]], [20]),
-                        ("报价明细", rows, [15] * len(rows[0]))])
+    widths = [15] * len(rows[0])
+    sheets = [("说明", [["样例说明"]] * (len(rows) + 1), [20]), ("报价明细", rows, widths)]
+    if second_detail:
+        sheets.append(("另一份明细", rows, widths))
+    write_xlsx(output, sheets)
     return output.getvalue()
+
+
+def _matches_original_amounts(main, quote_dir):
+    onto, _, _, _ = main._load_rules()
+    fixtures = ("feitai_budget.csv", "guijiao_124_basic.csv", "huaxibeian_newhouse.csv",
+                "sh_zhuoguan_halfpack.csv", "szxinxin_clinic_pdf.csv")
+    fields = ("name", "qty", "price", "amount")
+
+    def data_rows(quote, field):
+        return [tuple(row[key] for key in fields) for row in quote[field] if row["name"]]
+
+    with TemporaryDirectory(prefix="zmb_upload_parity_") as temp:
+        path = Path(temp) / "quote.xlsx"
+        for fixture in fixtures:
+            source = quote_dir / fixture
+            path.write_bytes(_book(source.read_bytes()))
+            original = main.pipeline.load_quote(source, source.stem)
+            imported = main.clearance_mod.load_structured_quote(path, source.stem, onto)
+            if any(data_rows(original, field) != data_rows(imported, field) for field in ("rows", "summary_rows")):
+                return False
+            if original["total"] != imported["total"] or original["recon"] != imported["recon"]:
+                return False
+    return True
 
 
 def self_test():
@@ -152,6 +187,56 @@ def self_test():
 
     asyncio.run(workflow())
 
+    async def audit_uploads():
+        from starlette.requests import Request
+
+        request = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 1)})
+        samples = os.path.join(main.pipeline.DATA, "samples")
+        with open(os.path.join(samples, "company_a.csv"), "rb") as f:
+            first = f.read()
+        with open(os.path.join(samples, "company_b.csv"), "rb") as f:
+            second = f.read()
+        mixed = [("甲.csv", first), ("乙.xlsx", _book(second))]
+
+        async def send(handler, files):
+            return await handler(request, files=[_up(name, data) for name, data in files],
+                                 template_key="old_house", scope="full")
+
+        baseline = await send(main.api_audit, [("甲.csv", first), ("乙.csv", second)])
+        api = await send(main.api_audit, mixed)
+        data = json.loads(api.body)
+        digest = data.get("fingerprint")
+        expect("混合报价在 JSON 中复现纯 CSV 的审计指纹和分单据结论",
+               api.status_code == baseline.status_code == 200 and bool(digest)
+               and data["fingerprint"] == json.loads(baseline.body)["fingerprint"]
+               and data["documents"] == json.loads(baseline.body)["documents"])
+        report = await send(main.audit, mixed)
+        expect("首页审计报告显示两家报价和相同指纹",
+               report.status_code == 200 and all(value in _body(report) for value in ("甲", "乙", digest or "缺少指纹")))
+        sheet = await send(main.audit_xlsx, mixed)
+        expect("可审计工作簿包含与在线报告一致的指纹",
+               sheet.status_code == 200 and bool(digest) and _export_has_fingerprint(sheet.body, digest))
+
+        ambiguous = [("甲.csv", first), ("乙.xlsx", _book(second, second_detail=True))]
+        for handler in (main.audit, main.audit_xlsx, main.api_audit):
+            response = await send(handler, ambiguous)
+            expect(f"{handler.__name__} 明示多张明细并停止审计",
+                   response.status_code == 400 and "多张报价明细表" in _body(response)
+                   and "另一份明细" in _body(response))
+        duplicate = await send(main.api_audit, [("甲.csv", first), ("甲.xlsx", _book(second))])
+        expect("同名报价报告提示改名", duplicate.status_code == 400 and "报价名称重复" in _body(duplicate))
+        over_limit = await send(main.api_audit, [(f"公司{i}.csv", first) for i in range(5)])
+        expect("JSON 审计执行与表单相同的四份上限", over_limit.status_code == 400 and "2–4" in _body(over_limit))
+
+    with patch.object(main, "_persist", return_value=None), \
+            patch.object(main, "_rate_ok", return_value=(True, 60)), \
+            patch.object(main.cache_mod, "get_cache", return_value=main.cache_mod.Cache(url="")), \
+            patch.object(main.llm_mod, "get_client", return_value=main.llm_mod.LLMClient(api_key="", enabled=False)):
+        asyncio.run(audit_uploads())
+
+    expect("五份真实报价另存为 XLSX 后量价明细、汇总和对账一致",
+           _matches_original_amounts(main, Path(main.pipeline.DATA) / "real"))
+
     failed = [x for x in results if x["status"] != "pass"]
     return {"self_test": "PASS" if not failed else "FAIL",
             "checks": len(results), "passed": len(results) - len(failed),
@@ -159,7 +244,7 @@ def self_test():
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="落实核对上传链路自测")
+    ap = argparse.ArgumentParser(description="报价单上传链路自测")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)

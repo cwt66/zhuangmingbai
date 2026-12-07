@@ -77,6 +77,8 @@ PY'
 
 ### 2.4 配置 nginx
 
+站点配置允许 20 MiB 的请求体，覆盖 4 份各 4 MiB 的报价及 multipart 请求开销。应用仍按每份报价 4 MiB 校验。
+
 ```bash
 # 启用站点
 sudo ln -sf /etc/nginx/sites-available/zhuangmingbai /etc/nginx/sites-enabled/

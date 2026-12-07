@@ -14,6 +14,7 @@ import csv
 import json
 import os
 import sys
+from collections import Counter
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
@@ -37,30 +38,34 @@ def run():
     coverage = json.load(open(os.path.join(DATA, "coverage_v0.json"), encoding="utf-8"))
 
     rows = []
-    tot = {"auto": [0, 0, 0], "all": [0, 0, 0]}
+    totals = {"auto": Counter(), "all": Counter()}
     for slug, fn, tpl, scope, gpath in DOCS_N4:
         q = [build_line_index(load_quote(os.path.join(DATA, "real", fn), slug), onto)]
         res = audit(q, onto, templates, rules, coverage, template_key=tpl, scope=scope)[slug]
-        gold = list(csv.DictReader(open(os.path.join(BASE, gpath), encoding="utf-8-sig")))
-        gm = {g["cid"] for g in gold if g["golden_state"] == "missing"}
-        gp = {g["cid"] for g in gold if g["golden_state"] == "present"}
+        with open(os.path.join(BASE, gpath), encoding="utf-8-sig", newline="") as f:
+            states = {g["cid"]: g["golden_state"] for g in csv.DictReader(f)}
+        gm = sum(state == "missing" for state in states.values())
         for mode in ("auto", "all"):
             pred = {m["cid"] for m in res["missing"] if mode == "all" or m["tier"] == "auto"}
-            tp, fp = len(pred & gm), len(pred & gp)
-            tot[mode][0] += tp
-            tot[mode][1] += fp
-            tot[mode][2] += len(gm)
+            hits = Counter(states.get(cid) for cid in pred)
+            tp, fp = hits["missing"], hits["present"]
+            counts = {"gm": gm, "pred": len(pred), "tp": tp, "fp": fp, "fn": gm - tp,
+                      "na_conflict": hits["not_applicable"],
+                      "unscored": len(pred) - tp - fp - hits["not_applicable"]}
+            totals[mode].update(counts)
             p = round(tp / (tp + fp), 3) if (tp + fp) else None
-            r = round(tp / len(gm), 3) if gm else None
-            rows.append({"doc": slug, "mode": mode, "gm": len(gm), "pred": len(pred), "tp": tp, "fp": fp, "p": p, "r": r})
+            r = round(tp / gm, 3) if gm else None
+            rows.append({"doc": slug, "mode": mode, **counts, "p": p, "r": r,
+                         "na_conflict_ids": sorted(cid for cid in pred if states.get(cid) == "not_applicable")})
 
     summary = {}
-    for mode in ("auto", "all"):
-        tp, fp, gm = tot[mode]
+    for mode, counts in totals.items():
+        tp, fp, gm = counts["tp"], counts["fp"], counts["gm"]
         summary[mode] = {
-            "tp": tp, "fp": fp, "gm": gm,
+            **counts,
             "precision": round(tp / (tp + fp), 3) if (tp + fp) else None,
             "precision_ci": ge.wilson(tp, tp + fp),
+            "confirmed_share": round(tp / counts["pred"], 3) if counts["pred"] else None,
             "recall": round(tp / gm, 3) if gm else None,
             "recall_ci": ge.wilson(tp, gm),
         }
