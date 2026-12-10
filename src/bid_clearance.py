@@ -251,7 +251,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
                 unit_ok_count += 1
 
             # C2 零/负单价红线
-            if (unit_price <= 0 or amount < 0) and not is_gift and name:
+            if ((unit_price <= 0 and not it.get("price_range")) or amount < 0) and not is_gift and name:
                 zero_price_rows.append({
                     "rule_id": "C2_zero_or_negative_price",
                     "quote": qname,

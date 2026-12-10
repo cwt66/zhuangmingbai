@@ -33,7 +33,6 @@ import hashlib
 import hmac
 import io
 import json
-import math
 import os
 import posixpath
 import re
@@ -42,6 +41,12 @@ import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
+
+if __package__:
+    from . import money
+else:
+    import money
+
 
 # 标准列。注意：真实单据列名千差万别，靠 HEADER_ALIASES 映射，不靠位置
 COLUMNS = ["序号", "项目名称", "规格工艺", "单位", "数量", "单价", "合价", "备注"]
@@ -60,6 +65,10 @@ HEADER_ALIASES = {
 
 class PerceptionError(RuntimeError):
     """感知层失败。必须显式抛出，不允许返回空结果让上层误判为"没漏项"。"""
+
+
+class QuoteCellError(PerceptionError):
+    """需回到原表核对的数据问题。"""
 
 
 # ---------------------------------------------------------------- 华为云签名
@@ -360,6 +369,11 @@ def _csv_to_rows(path):
             if not any((c or "").strip() for c in row):
                 continue
             grid.append({_col_letter(i): (c or "").strip() for i, c in enumerate(row)})
+    header, _ = detect_header(grid)
+    if header is not None:
+        for index, row in enumerate(grid[header + 1:], start=header + 2):
+            if not row.keys() <= grid[header].keys():
+                raise QuoteCellError(f"第 {index} 个表格行的字段多于表头，请检查分隔符或给含逗号的金额加双引号。")
     return grid
 
 
@@ -626,23 +640,10 @@ def map_header(cells):
 
 
 def _num(v):
-    if v is None:
-        return None
-    if isinstance(v, (int, float)):
-        return float(v) if math.isfinite(v) else None
-    s = str(v).replace(",", "").replace("，", "").replace("元", "").strip()
-    s = re.sub(r"[－−—–﹣―]", "-", s)
     try:
-        number = float(s)
-    except ValueError:
-        pass
-    else:
-        return number if math.isfinite(number) else None
-    m = re.search(r"-?\d+(?:\.\d+)?", s)
-    if not m:
+        return money.quote_number(v, "合价", "表格")
+    except money.QuoteNumberError:
         return None
-    number = float(m.group())
-    return number if math.isfinite(number) else None
 
 
 def _next_col(letter):
@@ -730,7 +731,7 @@ def rows_to_quote(raw_rows, header_row_index=None):
         raise PerceptionError("前 8 行里没找到可识别的表头（至少需要 项目名称/单位/数量/合价）")
 
     out, bad_arith, no_name = [], [], 0
-    for cells in raw_rows[header_idx + 1:]:
+    for index, cells in enumerate(raw_rows[header_idx + 1:], start=header_idx + 2):
         name = (cells.get(mapping.get("项目名称", ""), "") or "").strip()
         if not name:
             no_name += 1
@@ -739,10 +740,22 @@ def rows_to_quote(raw_rows, header_row_index=None):
                "项目名称": name,
                "规格工艺": (cells.get(mapping.get("规格工艺", ""), "") or "").strip(),
                "单位": (cells.get(mapping.get("单位", ""), "") or "").strip(),
-               "数量": _num(cells.get(mapping.get("数量", ""))),
-               "单价": _num(cells.get(mapping.get("单价", ""))),
-               "合价": _num(cells.get(mapping.get("合价", ""))),
                "备注": (cells.get(mapping.get("备注", ""), "") or "").strip()}
+        try:
+            raw_price = cells.get(mapping.get("单价"))
+            interval = money.unit_price_range(raw_price)
+            for field in ("数量", "单价", "合价"):
+                if field == "单价" and interval:
+                    rec[field] = None
+                    rec["备注"] = money.range_note(rec["备注"], raw_price)
+                    rec["price_range"] = raw_price
+                    continue
+                rec[field] = money.quote_number(cells.get(mapping.get(field)), field,
+                                                f"第 {index} 个表格行「{name}」")
+            if interval and rec["合价"] is None:
+                raise QuoteCellError(f"第 {index} 个表格行「{name}」只有单价区间，请核对合价。")
+        except money.QuoteNumberError as e:
+            raise QuoteCellError(str(e)) from e
         if rec["数量"] is not None and rec["单价"] is not None and rec["合价"] is not None:
             calc = round(rec["数量"] * rec["单价"], 2)
             if abs(calc - rec["合价"]) > max(1.0, rec["合价"] * 0.01):
@@ -834,4 +847,4 @@ def write_csv(rows, path):
         w = csv.DictWriter(f, fieldnames=COLUMNS)
         w.writeheader()
         for r in rows:
-            w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in COLUMNS})
+            w.writerow({**{k: r.get(k) for k in COLUMNS}, "单价": r.get("price_range", r.get("单价"))})

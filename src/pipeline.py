@@ -30,11 +30,13 @@ try:                      # 作为包引用（main.py: from src import pipeline�
     from . import obligations as oblig
     from . import pricing_system as pricing
     from . import addon_forecast as addon
+    from . import money
     from . import doc_gate
 except ImportError:       # 作为脚本/顶层模块引用（scripts 里 sys.path 指向 src）
     import obligations as oblig
     import pricing_system as pricing
     import addon_forecast as addon
+    import money
     import doc_gate
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -183,7 +185,7 @@ def reconcile(detail_rows, summary_rows):
     detail_sum = round(sum(r["amount"] for r in detail_rows), 2)
     fees = [r for r in summary_rows
             if any(k in r["name"] for k in FEE_KEYWORDS)
-            and not any(k in r["name"] for k in GRAND_KEYWORDS)]
+            and not any(k in r["name"] for k in GRAND_KEYWORDS + DISCOUNT_KEYWORDS)]
     fee_sum = round(sum(r["amount"] for r in fees), 2)
     grand_rows = [r for r in summary_rows
                   if any(k in r["name"] for k in GRAND_KEYWORDS)
@@ -322,25 +324,27 @@ def load_quote(path, label):
             return (r.get(col) or "").strip() if col else ""
 
         def num(canon):
-            v = cell(canon).replace(",", "").replace("，", "")
-            # 负号在真实单据里至少有 6 种写法。OCR 会把 ASCII "-" 认成全角「－」、
-            # 数学减号「−」或破折号「—」，手工录入还有「﹣」「―」。
-            # 只认 ASCII 的后果不是报错，而是**静默变成 0**——一张写着「优惠 3,000」的
-            # 报价单会被算成没有优惠，而报告里看不出任何异常。
-            for ch in ("\uff0d", "\u2212", "\u2014", "\u2013", "\ufe63", "\u2015"):
-                v = v.replace(ch, "-")
-            v = v.strip()
-            try:
-                return float(v)
-            except ValueError:
-                return 0.0
+            value = money.quote_number(cell(canon), canon, f"《{label}》第 {reader.line_num} 行")
+            return 0.0 if value is None else value
+
+        if None in r:
+            raise HeaderMismatchError(f"《{label}》第 {reader.line_num} 行的字段多于表头，请检查分隔符或给含逗号的金额加双引号。")
+        raw_price = cell("单价")
+        interval = money.unit_price_range(raw_price)
+        amount = num("合价")
+        note = cell("备注")
+        if interval:
+            if not cell("合价"):
+                raise money.QuoteNumberError(f"《{label}》第 {reader.line_num} 行只有单价区间，请核对合价。")
+            note = money.range_note(note, raw_price)
         rows.append({
             "no": cell("序号") or str(i),
             "name": cell("项目名称"),
             "spec": cell("规格工艺"),
             "unit": cell("单位"),
-            "qty": num("数量"), "price": num("单价"), "amount": num("合价"),
-            "note": cell("备注"),
+            "qty": num("数量"), "price": 0.0 if interval else num("单价"), "amount": amount,
+            "note": note,
+            **({"price_range": raw_price} if interval else {}),
         })
     summary = [x for x in rows if _is_summary_row(x)]
     detail = [x for x in rows if not _is_summary_row(x)]
@@ -960,17 +964,21 @@ def find_doc_recon(quote, rule):
     if rec.get("ok") is not False:
         return []
     diff = rec["diff"]
-    calc = round(rec["detail_sum"] + rec["fee_sum"], 2)
+    calc = money.reconciled_total(rec)
+    formula = rule["then"]["evidence"]["formula"]
+    if rec.get("discount_sum"):
+        formula += "；本单括号内的合计另加带符号减项 " + fmt_money(rec["discount_sum"])
     c = confidence(rule["strength"], 0.98, 0.95, True)
     return [{
         "cid": None, "concept": "文档合计",
         "line": (rec.get("grand") or {}).get("no") or "—",
-        "issue": "整单加总对不上：明细 %s + 取费 %s = %s，印刷合计 %s，差 %s 元" % (
-            fmt_money(rec["detail_sum"]), fmt_money(rec["fee_sum"]), fmt_money(calc),
+        "issue": "整单加总对不上：明细 %s + 取费 %s%s = %s，印刷合计 %s，差 %s 元" % (
+            fmt_money(rec["detail_sum"]), fmt_money(rec["fee_sum"]),
+            " + 带符号减项 " + fmt_money(rec["discount_sum"]) if rec.get("discount_sum") else "", fmt_money(calc),
             fmt_money(rec["grand"]["amount"]), fmt_money(diff)),
         "amount": abs(diff), "rule": rule["id"], "confidence": c, "tier": tier(c),
         "evidence": {"basis": rule["then"]["evidence"]["basis"],
-                     "formula": rule["then"]["evidence"]["formula"]},
+                     "formula": formula},
     }]
 
 
@@ -1455,19 +1463,21 @@ def build_html(quotes, res):
                              '（明细之和 <b>%s</b>）</span></div>'
                              % (head, fmt_money(rec.get("detail_sum") or 0)))
             continue
-        calc = round((rec["detail_sum"] or 0) + (rec["fee_sum"] or 0), 2)
+        calc = money.reconciled_total(rec)
         ok = rec.get("ok")
         diff = rec.get("diff") or 0
         rec_lines.append(
             '<div class="recon">%s'
             '<span class="k">工序明细 <b>%s</b></span>'
-            '<span class="k">取费 <b>%s</b></span>'
+            '<span class="k">取费 <b>%s</b></span>%s'
             '<span class="k">合计 <b>%s</b></span>'
             '<span class="k">印刷合计 <b>%s</b></span>'
             '<span class="k">差 <b>%s</b> 元</span>'
             '<span class="st %s">%s</span>'
             '%s</div>' % (
-                head, fmt_money(rec["detail_sum"]), fmt_money(rec["fee_sum"]), fmt_money(calc),
+                head, fmt_money(rec["detail_sum"]), fmt_money(rec["fee_sum"]),
+                '<span class="k">带符号减项 <b>%s</b></span>' % fmt_money(rec["discount_sum"]) if rec.get("discount_sum") else "",
+                fmt_money(calc),
                 fmt_money(rec["grand"]["amount"]), fmt_money(diff),
                 "ok" if ok else "bad", "对平" if ok else "不符",
                 "" if ok else '<span class="hint">差额三个常见来源：①原单手工加总错误 '

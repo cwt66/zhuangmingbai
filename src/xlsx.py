@@ -148,7 +148,7 @@ def build_audit_sheets(quotes, res, meta=None):
     missing = [["公司", "工序", "参照金额", "档位", "基准", "公式"]]
     dups = [["公司", "工序", "行号", "金额", "档位", "基准", "公式"]]
     risks = [["公司", "工序", "行号", "问题", "规则", "证据强度", "档位"]]
-    recon = [["公司", "明细合计", "取费", "印刷合计", "差额", "是否对平"]]
+    recon = [["公司", "明细合计", "取费", "印刷合计", "差额", "是否对平", "带符号减项"]]
     for q in quotes:
         r = res.get(q["label"]) or {}
         exp = r.get("exposure") or []
@@ -171,7 +171,7 @@ def build_audit_sheets(quotes, res, meta=None):
         rec = q.get("recon") or {}
         recon.append([q["label"], rec.get("detail_sum"), rec.get("fee_sum"),
                       (rec.get("grand") or {}).get("amount"), rec.get("diff"),
-                      "是" if rec.get("ok") is True else ("否" if rec.get("ok") is False else "未提供合计")])
+                      "是" if rec.get("ok") is True else ("否" if rec.get("ok") is False else "未提供合计"), rec.get("discount_sum") or 0])
     notes = [
         ["装明白 · 可计算审计 · 导出说明"],
         ["生成时间", (meta or {}).get("time") or ""],
@@ -185,7 +185,7 @@ def build_audit_sheets(quotes, res, meta=None):
         ("漏项", missing, [22, 18, 12, 8, 46, 46]),
         ("重复计价", dups, [22, 18, 14, 12, 8, 40, 40]),
         ("风险", risks, [22, 22, 10, 52, 16, 10, 8]),
-        ("对账", recon, [22, 12, 12, 12, 12, 14]),
+        ("对账", recon, [22, 12, 12, 12, 12, 14, 14]),
         ("说明", notes, [12, 100]),
     ]
 

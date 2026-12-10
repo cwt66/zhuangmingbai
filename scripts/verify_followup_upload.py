@@ -217,6 +217,29 @@ def self_test():
         expect("可审计工作簿包含与在线报告一致的指纹",
                sheet.status_code == 200 and bool(digest) and _export_has_fingerprint(sheet.body, digest))
 
+        # 通过真实入口检查换格式前后的货币符号、负数及含糊金额。
+        def change_amount(value):
+            lines = list(csv.reader(io.StringIO(second.decode("utf-8-sig"))))
+            lines[1][lines[0].index("合价")] = value
+            buf = io.StringIO()
+            csv.writer(buf).writerows(lines)
+            return buf.getvalue().encode("utf-8-sig")
+
+        for raw, canonical in (("￥1,408.00", "1408"), ("(300.00)", "-300")):
+            expected = await send(main.api_audit, [("甲.csv", first), ("乙.csv", change_amount(canonical))])
+            for ext in ("csv", "xlsx"):
+                changed = change_amount(raw)
+                response = await send(main.api_audit, [("甲.csv", first), ("乙." + ext, _book(changed) if ext == "xlsx" else changed)])
+                expect(f"{ext} 金额 {raw} 与 {canonical} 的逐单结论一致",
+                       expected.status_code == response.status_code == 200
+                       and json.loads(expected.body)["documents"] == json.loads(response.body)["documents"])
+        for raw in ("800–1200", "待定", "NaN", "1e999", "12,34"):
+            changed = change_amount(raw)
+            for ext in ("csv", "xlsx"):
+                response = await send(main.api_audit, [("甲.csv", first), ("乙." + ext, _book(changed) if ext == "xlsx" else changed)])
+                expect(f"{ext} 合价 {raw} 提示回原表核对",
+                       response.status_code == 400 and "合价" in _body(response) and "行" in _body(response))
+
         ambiguous = [("甲.csv", first), ("乙.xlsx", _book(second, second_detail=True))]
         for handler in (main.audit, main.audit_xlsx, main.api_audit):
             response = await send(handler, ambiguous)
@@ -252,6 +275,23 @@ def self_test():
                        all(main.api_audit_detail(key).status_code == 404 for key in (other, legacy)))
         finally:
             main._owner.reset(token)
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "discount.csv"
+        path.write_text("项目名称,单位,数量,单价,合价\n"
+                        "防水,㎡,2,500,1000\n"
+                        "工程管理费优惠,项,1,(300),(300)\n"
+                        "合计,,,,700\n", encoding="utf-8")
+        quote = main.pipeline.load_quote(path, "优惠报价")
+        recon = quote["recon"]
+        quality = main._quality([quote], {})
+        expect("管理费优惠仅进一次减项，分位对账与印刷合计一致",
+               recon["fee_sum"] == 0 and recon["discount_sum"] == -300 and recon["diff"] == 0
+               and quality["recon_exact"][0]["ok"])
+        quote["rows"][0]["amount"] = 0
+        quality = main._quality([quote], {})
+        expect("零合价的非零量价行进入报告算术复核",
+               quality["arith_rows"] == 1 and quality["arith_bad"] == 1 and quality["gate"] == "review")
 
     failed = [x for x in results if x["status"] != "pass"]
     return {"self_test": "PASS" if not failed else "FAIL",

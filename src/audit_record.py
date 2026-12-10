@@ -33,7 +33,7 @@ import pipeline as P  # noqa: E402
 STANDARDS = ["templates_v0.json", "ontology_v0.json", "rules_v0.json",
              "coverage_v0.json", "reference_prices.json", "template_scopes.json"]
 CODE = ["pipeline.py", "obligations.py", "pricing_system.py",
-        "addon_forecast.py", "doc_gate.py"]
+        "addon_forecast.py", "doc_gate.py", "money.py"]
 
 
 def sha256_file(path):

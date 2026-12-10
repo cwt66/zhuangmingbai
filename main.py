@@ -567,9 +567,10 @@ def _quality(quotes, res):
     arith_bad = 0
     for q in quotes:
         for r in (q.get("rows") or []):
-            if r.get("qty") and r.get("price") and r.get("amount"):
+            difference = pipeline.line_arithmetic_difference(r)
+            if difference is not None:
                 arith_rows += 1
-                if abs(r["qty"] * r["price"] - r["amount"]) > 1:
+                if abs(difference) > 1:
                     arith_bad += 1
     recon = []
     recon_exact = []
@@ -580,11 +581,12 @@ def _quality(quotes, res):
                           "diff": rec.get("diff"), "ok": rec.get("ok")})
             detail = money.sum2([r["amount"] for r in (q.get("rows") or [])])
             fees = money.sum2([f["amount"] for f in (rec.get("fees") or [])])
-            diff = money.diff2(rec["grand"]["amount"], money.q2(detail + fees))
+            discounts = money.sum2([row["amount"] for row in rec.get("discounts", [])])
+            diff = money.diff2(rec["grand"]["amount"], detail + fees + discounts)
             recon_exact.append({"label": q["label"], "diff": str(diff),
                                 "ok": diff == money.d("0")})
     rate = round(aligned / rows, 3) if rows else 0.0
-    ok = bool(rows) and rate >= 0.6 and arith_bad == 0
+    ok = bool(rows) and rate >= 0.6 and arith_bad == 0 and all(item["ok"] for item in recon)
     return {
         "rows": rows, "aligned": aligned, "align_rate": rate,
         "arith_rows": arith_rows, "arith_bad": arith_bad,
@@ -611,7 +613,7 @@ def _quality_html(q):
     if q.get("recon_exact"):
         parts = []
         for x in q["recon_exact"][:3]:
-            parts.append("%s %s" % (x.get("label"), "对平" if x.get("ok") else "差 " + str(x.get("diff"))))
+            parts.append("%s %s" % (html_mod.escape(str(x.get("label") or "")), "对平" if x.get("ok") else "差 " + str(x.get("diff"))))
         exact = " ｜ 分位对账 " + "；".join(parts)
     return ('<div class="qgate" style="max-width:1040px;margin:22px auto;padding:14px 20px;'
             'border:1px solid #E4E2DC;border-left:4px solid %s;background:#fff;font-size:13px;'
@@ -712,7 +714,7 @@ def _rows_csv_text(rows):
     w = csv.DictWriter(buf, fieldnames=perception.COLUMNS)
     w.writeheader()
     for r in rows:
-        w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in perception.COLUMNS})
+        w.writerow({**{k: r.get(k) for k in perception.COLUMNS}, "单价": r.get("price_range", r.get("单价"))})
     return buf.getvalue()
 
 
@@ -777,6 +779,8 @@ async def vision_audit(request: Request, csv_text: str = Form(default=""),
         html = _decorate(html, quotes, res, aid, "本地 OCR + 人工校对")
     except WrongDocTypeError as e:
         return _err("文档类型不符", str(e), 400)
+    except money.QuoteNumberError as e:
+        return _err("量价需要核对", html_mod.escape(str(e)), 400)
     except pipeline.HeaderMismatchError as e:
         return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
     except EmptyRowsError as e:
@@ -859,6 +863,8 @@ def demo():
                          pdf_url="/demo.pdf", bundle_url="/demo.bundle.zip")
     except WrongDocTypeError as e:
         return _err("文档类型不符", str(e), 400)
+    except money.QuoteNumberError as e:
+        return _err("量价需要核对", html_mod.escape(str(e)), 400)
     except pipeline.HeaderMismatchError as e:
         return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
     except EmptyRowsError as e:
@@ -1416,6 +1422,8 @@ async def perceive_run(request: Request, file: UploadFile = File(default=None),
         todo.close()
         try:
             rows, meta, report = perception.perceive(todo.name, provider=provider)
+        except perception.QuoteCellError as e:
+            return _err("量价需要核对", html_mod.escape(str(e)), 400)
         except perception.PerceptionError as e:
             if structured:
                 return _err("表格未进入审计", html_mod.escape(str(e)), 400)
@@ -1446,6 +1454,8 @@ async def perceive_run(request: Request, file: UploadFile = File(default=None),
         # /perceive 是单文件入口，守门失败必须明确报 400 并说明「为什么这不是报价单」，
         # 不能让它冒泡成 500（2026-11-05 实测发现的真实缺陷）。
         return _err("文档类型不符", str(e), 400)
+    except money.QuoteNumberError as e:
+        return _err("量价需要核对", html_mod.escape(str(e)), 400)
     except pipeline.HeaderMismatchError as e:
         return _err("表头不符", "%s 请确认为带「项目名称/数量/单价/合价」列的报价表。" % e, 400)
     except EmptyRowsError as e:

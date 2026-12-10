@@ -166,8 +166,8 @@ def export_pdf(path, quotes, res, source="", fingerprint=""):
         rec = r.get("recon") or {}
         if rec.get("grand"):
             story.append(Paragraph(
-                "整单对账：明细 %s + 取费 %s，印刷合计 %s，差 %s（%s）"
-                % (_money(rec.get("detail_sum")), _money(rec.get("fee_sum")),
+                "整单对账：明细 %s + 取费 %s + 带符号减项 %s，印刷合计 %s，差 %s（%s）"
+                % (_money(rec.get("detail_sum")), _money(rec.get("fee_sum")), _money(rec.get("discount_sum") or 0),
                    _money(rec["grand"]["amount"]), _money(rec.get("diff")),
                    "一致" if rec.get("ok") else "不符，须逐项核对"), st["note"]))
         obs = r.get("obligations") or []

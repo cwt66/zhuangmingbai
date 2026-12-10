@@ -125,7 +125,7 @@ class TestNegativeClaims(unittest.TestCase):
             f.write("项目名称,单位,数量,单价,合价\n"
                     "拆除墙体,m2,10,50,500\n"
                     "全屋优惠,项,1,3000,3000\n"
-                    "合计,,,,,500\n")
+                    "合计,,,,500\n")
         q = P.load_quote(p, "歧义")
         self.assertEqual(q["recon"]["discount_sum"], 0.0)
         self.assertTrue(q["recon"]["discount_ambiguous"])
