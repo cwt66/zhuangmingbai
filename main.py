@@ -13,7 +13,12 @@ import csv
 import html as html_mod
 import io
 import json
+from contextvars import ContextVar
+import hashlib
+import secrets
+import re
 import logging
+import mimetypes
 import os
 import sys
 import tempfile
@@ -23,9 +28,11 @@ from typing import Annotated, List
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(BASE, "web")
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
@@ -54,9 +61,38 @@ fmt_money = pipeline.fmt_money
 
 app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.1")
 logger = logging.getLogger(__name__)
+mimetypes.add_type("image/webp", ".webp")
+app.mount("/assets", StaticFiles(directory=os.path.join(WEB_DIR, "assets")), name="assets")
 
 _METRICS_START = _time_mod.time()
 _METRICS = {"requests_total": 0, "errors_total": 0, "audit_runs": 0, "clearance_runs": 0, "latency_ms_sum": 0.0}
+
+
+_owner = ContextVar("audit_owner", default="")
+_comparison = ContextVar("comparison_id", default="")
+
+
+@app.middleware("http")
+async def workspace_session(request: Request, call_next):
+    if request.url.path.startswith("/assets/"):
+        return await call_next(request)
+    token = request.cookies.get("zmb_session", "")
+    fresh = not re.fullmatch(r"[0-9a-f]{64}", token)
+    if fresh:
+        token = secrets.token_hex(32)
+    owner = _owner.set(hashlib.sha256(token.encode()).hexdigest())
+    candidate = request.query_params.get("comparison", "")
+    comparison = _comparison.set(candidate if re.fullmatch(r"[0-9a-f]{32}", candidate) else "")
+    try:
+        response = await call_next(request)
+        if fresh:
+            response.set_cookie("zmb_session", token, httponly=True, samesite="lax",
+                                secure=request.url.scheme == "https")
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+    finally:
+        _comparison.reset(comparison)
+        _owner.reset(owner)
 
 
 @app.middleware("http")
@@ -218,11 +254,11 @@ ERR = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <style>__CSS__</style></head><body><div class="wrap">
 <div class="kicker">装明白 · 可计算审计</div><h1 style="font-size:40px">这次没跑成</h1>
 <div class="err"><h2>__TITLE__</h2><p class="lead" style="font-size:16px">__DETAIL__</p></div>
-<p style="margin-top:30px"><a href="/">返回上传页</a>　·　<a href="/demo">用样例跑一次</a></p>
+<p style="margin-top:30px"><a href="__BACK__">返回当前步骤</a>　·　<a href="__DEMO__">用样例跑一次</a></p>
 </div></body></html>"""
 
 NAV = """<div class="nav"><b>装明白 · 可计算审计</b>
-<a href="/" style="margin-left:18px">重新上传</a><a href="/demo">样例演示</a><a href="/clearance">多单清标</a><a href="/real">真实单据</a><a href="/perceive">图片识别</a><a href="/review">解析校对</a><a href="/inquiry">问询单</a><a href="/inquiry/demo">对照问询单</a><a href="/inquiry/batch">三家对照</a><a href="/followup">落实情况</a><a href="/diff">两版对比</a><a href="/history">审计历史</a><a href="/ledger">可信账本</a><a href="/metrics?fmt=json">监控指标</a>
+<a href="/" style="margin-left:18px">首页</a><a href="/upload">重新上传</a><a href="/demo">样例演示</a><a href="/clearance">多单清标</a><a href="/real">真实单据</a><a href="/perceive">图片识别</a><a href="/review">解析校对</a><a href="/inquiry">问询单</a><a href="/inquiry/demo">对照问询单</a><a href="/inquiry/batch">三家对照</a><a href="/followup">落实情况</a><a href="/diff">两版对比</a><a href="/history">审计历史</a><a href="/ledger">可信账本</a><a href="/metrics?fmt=json">监控指标</a>
 <span class="right">浏览器 Ctrl/⌘+P 可另存为 PDF · <a href="/health">健康检查</a></span></div>"""
 
 
@@ -238,11 +274,70 @@ def _sub_page(body: str) -> HTMLResponse:
     return HTMLResponse(_page(body))
 
 
-def _err(title: str, detail: str, code: int = 400) -> HTMLResponse:
-    return HTMLResponse(
-        ERR.replace("__CSS__", CSS).replace("__TITLE__", title).replace("__DETAIL__", detail),
-        status_code=code,
-    )
+WORKSPACE_STEPS = (
+    ("upload", "/clearance", "上传报价", ""),
+    ("compare", "/clearance/demo", "报价对比", "演示样例"),
+    ("inquiry", "/followup/request", "生成问询单", ""),
+    ("followup", "/followup", "新版复核", ""),
+)
+
+
+def _workspace_response(document, current, *, headers=None, status_code=200, links_for_step=None):
+    links = []
+    destinations = {}
+    comparison = _comparison.get()
+    if comparison:
+        result_url = f"/clearance/result?comparison={comparison}"
+        destinations.update(compare=result_url, inquiry=result_url + "#clearance-totals",
+                            followup=result_url + "#clearance-totals")
+        for action in ("/followup/request", "/followup", "/diff"):
+            document = document.replace(f'action="{action}"', f'action="{action}?comparison={comparison}"')
+    destinations.update(links_for_step or {})
+    for step, href, label, detail in WORKSPACE_STEPS:
+        active = ' aria-current="page"' if step == current else ""
+        href = destinations.get(step, href)
+        if step == "compare" and href != "/clearance/demo":
+            detail = ""
+        caption = f"<small>{detail}</small>" if detail else ""
+        links.append(f'<a href="{href}"{active}>{label}{caption}</a>')
+    diff_active = ' aria-current="page"' if current == "diff" else ""
+    audit_active = ' aria-current="page"' if current == "audit" else ""
+    chrome = f"""
+      <a class="work-skip" href="#workspace-content">跳到主要内容</a>
+      <header class="work-top no-print">
+        <a href="/" class="work-brand"><span aria-hidden="true">装</span>装明白</a>
+        <a href="/">返回首页 <span aria-hidden="true">↗</span></a>
+      </header>
+      <div class="work-shell">
+        <aside class="work-rail no-print">
+          <nav aria-label="报价核对流程">{"".join(links)}</nav>
+          <nav class="work-extra" aria-label="其他工作台功能">
+            <a href="/diff"{diff_active}>两版差额</a>
+            <a href="/upload"{audit_active}>详细审计与导出</a>
+          </nav>
+        </aside>
+        <div class="work-content" id="workspace-content" tabindex="-1">
+    """
+    css = '<script defer src="/assets/upload.js"></script><link rel="stylesheet" href="/assets/theme.css"><link rel="stylesheet" href="/assets/workspace.css">'
+    document = document.replace("</head>", css + "</head>", 1)
+    document = document.replace("<body>", '<body class="workspace">' + chrome, 1)
+    document = document.replace("</body>", "</div></div></body>", 1)
+    return HTMLResponse(document, headers=headers, status_code=status_code)
+
+
+def _workspace_page(body, current, **options):
+    head = PAGE.split("<body>", 1)[0].replace("__CSS__", CSS)
+    return _workspace_response(f"{head}<body>{body}</body></html>", current, **options)
+
+
+def _err(title: str, detail: str, code: int = 400, *, workspace=None, retry=None) -> HTMLResponse:
+    back_path = retry or dict((step, path) for step, path, _, _ in WORKSPACE_STEPS).get(workspace, "/upload")
+    demo_path = "/clearance/demo" if workspace else "/demo"
+    document = (ERR.replace("__CSS__", CSS).replace("__BACK__", back_path).replace("__DEMO__", demo_path)
+                .replace("__TITLE__", title).replace("__DETAIL__", detail))
+    if workspace:
+        return _workspace_response(document, workspace, status_code=code)
+    return HTMLResponse(document, status_code=code)
 
 
 def _load_rules():
@@ -533,7 +628,7 @@ def _quality_html(q):
 def _persist(quotes, res, source="upload", docs=None):
     """把摘要写进 RDS/SQLite。失败不阻断报告——演示不能因为库挂了而白屏。"""
     try:
-        payload = {"quality": _quality(quotes, res), "documents": [
+        payload = {"owner": _owner.get(), "quality": _quality(quotes, res), "documents": [
             {"label": q["label"], "total": q.get("total"),
              "missing": [{"cid": m.get("cid"), "name": m.get("name") or m.get("concept"),
                           "amount": m.get("ref_amount"), "tier": m.get("tier")}
@@ -705,6 +800,8 @@ async def feedback(request: Request, audit_id: str = Form(default=""),
         return _err("请求过于频繁", "请稍后再试。", 429)
     if not audit_id:
         return _err("缺少审计编号", "反馈必须关联一次审计。", 400)
+    if not _owned_audit(audit_id):
+        return _err("没有这条记录", "请从当前浏览器的审计历史打开报告。", 404)
     store_mod.get_store().save_feedback(audit_id, role=role, useful=(useful == "1"), note=note)
     return _sub_page("""
 <h1>谢谢，反馈已记录</h1>
@@ -715,7 +812,12 @@ async def feedback(request: Request, audit_id: str = Form(default=""),
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTMLResponse(_page())
+    return FileResponse(os.path.join(WEB_DIR, "landing", "index.html"), media_type="text/html")
+
+
+@app.get("/upload", response_class=HTMLResponse)
+def audit_upload_page():
+    return _workspace_response(PAGE.replace("__CSS__", CSS).replace("__BODY__", ""), "audit")
 
 
 @app.get("/health")
@@ -917,7 +1019,7 @@ def inquiry_page():
         html = inquiry_mod.to_html(inquiry_mod.build(q, res))
     except Exception as e:  # noqa: BLE001
         return _err("问询单生成失败", str(e), 500)
-    return HTMLResponse(html)
+    return _workspace_response(html, "inquiry")
 
 
 @app.get("/inquiry/demo", response_class=HTMLResponse)
@@ -940,7 +1042,7 @@ def inquiry_demo():
             target, full[target["label"]], cross_unit=full.get("_cross_unit")))
     except Exception as e:  # noqa: BLE001
         return _err("样例问询单生成失败", str(e), 500)
-    return HTMLResponse(html)
+    return _workspace_response(html, "inquiry")
 
 
 @app.get("/inquiry/batch", response_class=HTMLResponse)
@@ -960,7 +1062,7 @@ def inquiry_batch():
         data = batch_mod.compare(quotes, res)
     except Exception as e:  # noqa: BLE001
         return _err("三家对照生成失败", str(e), 500)
-    return HTMLResponse(batch_mod.to_html(data))
+    return _workspace_response(batch_mod.to_html(data), "inquiry")
 
 
 def _followup_form(template_key, scope, *, original_only=False, reference=""):
@@ -997,18 +1099,6 @@ def _followup_form(template_key, scope, *, original_only=False, reference=""):
     """
 
 
-FOLLOWUP_FORM_CSS = """
-<style>
-.followup-form{margin:16px 0 22px;padding:16px;border:1px solid #E4E2DC;background:#fff;
- display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:12px}
-.followup-form label{display:flex;flex-direction:column;gap:4px;min-width:0;margin:0;font-size:13px}
-.followup-form input,.followup-form select,.followup-form button{font:inherit;padding:6px;max-width:100%}
-.followup-form button{border:0;border-radius:3px;background:#002FA7;color:white;cursor:pointer;align-self:end}
-@media print{.no-print{display:none!important}}
-</style>
-"""
-
-
 class QuoteUploadError(ValueError):
     def __init__(self, title, detail):
         super().__init__(detail)
@@ -1022,8 +1112,8 @@ def _quote_upload_context(template_key, scope):
         raise QuoteUploadError("报价范围不合法", "请选择全包或基础施工。")
 
 
-def _quote_upload_error(error):
-    return _err(error.title, html_mod.escape(str(error)), 400)
+def _quote_upload_error(error, current="audit", retry=None):
+    return _err(error.title, html_mod.escape(str(error)), workspace=current, retry=retry)
 
 
 def _verify_quote_reference(actual, supplied):
@@ -1100,11 +1190,19 @@ async def _read_quote_uploads(files, count, reader, *, max_count=None):
 
 
 def _followup_link(path, template_key, scope, reference=""):
-    # 模板与范围已经过白名单检查，编号来自源报价哈希或十六进制校验。
-    query = f"template_key={template_key}&amp;scope={scope}"
+    from urllib.parse import urlencode
+    params = {"template_key": template_key if template_key in ("old_house", "new_house") else "old_house",
+              "scope": scope if scope in ("base", "full") else "full"}
     if reference:
-        query += f"&amp;reference={reference}"
-    return f"{path}?{query}"
+        params["reference"] = reference
+    if _comparison.get():
+        params["comparison"] = _comparison.get()
+    return path + "?" + html_mod.escape(urlencode(params))
+
+
+def _workflow_links(template_key, scope, reference):
+    return {step: _followup_link(path, template_key, scope, reference)
+            for step, path in (("inquiry", "/followup/request"), ("followup", "/followup"))}
 
 
 @app.get("/followup/request", response_class=HTMLResponse)
@@ -1112,17 +1210,16 @@ def followup_request_page(template_key: str = "old_house", scope: str = "full", 
     try:
         _quote_upload_context(template_key, scope)
     except QuoteUploadError as e:
-        return _quote_upload_error(e)
+        return _quote_upload_error(e, "inquiry", _followup_link("/followup/request", template_key, scope, reference))
     form = _followup_form(template_key, scope, original_only=True, reference=reference)
     selected = (f'<p>已选清标记录 <code>{html_mod.escape(reference)}</code>。请重新上传该报价方的原版。</p>'
                 if reference else "")
-    return _clearance_page(f"""
-      {FOLLOWUP_FORM_CSS}
+    return _workspace_page(f"""
       <main class="wrap"><h1>生成报价问询单</h1>
       <p class="lead">选择一家报价方的原版。保留问询单上的核对编号，收到回复后用它校验原版与核对范围。</p>
       {selected}{form}
-      <p><a href="{_followup_link('/followup', template_key, scope)}">已有新版？直接复核</a></p>
-      </main>""")
+      <p><a href="{_followup_link('/followup', template_key, scope, reference)}">已有新版？直接复核</a></p>
+      </main>""", "inquiry", links_for_step=_workflow_links(template_key, scope, reference))
 
 
 @app.post("/followup/request", response_class=HTMLResponse)
@@ -1135,10 +1232,13 @@ async def followup_request_submit(files: List[UploadFile] = File(default=None),
         inquiry = inquiry_mod.build(quote, report)
         _verify_quote_reference(inquiry["meta"]["quote_reference"], reference)
     except QuoteUploadError as e:
-        return _quote_upload_error(e)
-    url = _followup_link("/followup", template_key, scope, inquiry["meta"]["quote_reference"])
+        return _quote_upload_error(e, "inquiry", _followup_link("/followup/request", template_key, scope, reference))
+    reference = inquiry["meta"]["quote_reference"]
+    url = _followup_link("/followup", template_key, scope, reference)
     actions = f'<p class="no-print">可用浏览器打印功能保存问询单。收到回复后，<a href="{url}">上传同一家新版</a>。</p>'
-    return HTMLResponse(inquiry_mod.to_html(inquiry, top_html=actions), headers={"Cache-Control": "no-store"})
+    return _workspace_response(inquiry_mod.to_html(inquiry, top_html=actions), "inquiry",
+                               links_for_step=_workflow_links(template_key, scope, reference),
+                               headers={"Cache-Control": "no-store"})
 
 
 @app.get("/followup", response_class=HTMLResponse)
@@ -1146,13 +1246,13 @@ def followup_page(template_key: str = "old_house", scope: str = "full", referenc
     try:
         _quote_upload_context(template_key, scope)
     except QuoteUploadError as e:
-        return _quote_upload_error(e)
-    form = FOLLOWUP_FORM_CSS + _followup_form(template_key, scope, reference=reference)
+        return _quote_upload_error(e, "followup", _followup_link("/followup", template_key, scope, reference))
+    form = _followup_form(template_key, scope, reference=reference)
     if reference:
-        return _clearance_page(f"""
+        return _workspace_page(f"""
           <main class="wrap"><h1>核对新版报价</h1>
           <p class="lead">上传同一家报价方的两版，系统将按原版问询逐条复核。</p>{form}</main>
-        """)
+        """, "followup", links_for_step=_workflow_links(template_key, scope, reference))
 
     before = os.path.join(pipeline.DATA, "real", "feitai_budget.csv")
     after = os.path.join(pipeline.DATA, "samples", "feitai_change_demo.csv")
@@ -1163,7 +1263,7 @@ def followup_page(template_key: str = "old_house", scope: str = "full", referenc
         [before, after], ["翡翠台 · 原版", "翡翠台 · 模拟新版"], "old_house", "full")
     result = followup_mod.check(inquiry_mod.build(q1, r1), q2, r2, before_res=r1)
     guide = '<p class="no-print">以下结果使用真实脱敏原版和人工构造的模拟新版。</p>'
-    return HTMLResponse(followup_mod.to_html(result, top_html=guide + form))
+    return _workspace_response(followup_mod.to_html(result, top_html=guide + form), "followup")
 
 
 @app.post("/followup", response_class=HTMLResponse)
@@ -1177,21 +1277,19 @@ async def followup_upload(files: List[UploadFile] = File(default=None),
         reference = reference.strip().lower()
         _verify_quote_reference(inquiry["meta"]["quote_reference"], reference)
     except QuoteUploadError as e:
-        return _quote_upload_error(e)
+        return _quote_upload_error(e, "followup", _followup_link("/followup", template_key, scope, reference))
     result = followup_mod.check(inquiry, q2, r2, before_res=r1)
-    form = FOLLOWUP_FORM_CSS + _followup_form(template_key, scope, reference=reference)
-    return HTMLResponse(followup_mod.to_html(result, top_html=form), headers={"Cache-Control": "no-store"})
+    form = _followup_form(template_key, scope, reference=reference)
+    return _workspace_response(followup_mod.to_html(result, top_html=form), "followup",
+                               links_for_step=_workflow_links(template_key, scope, reference),
+                               headers={"Cache-Control": "no-store"})
 
 
-DIFF_FORM = """<form method="post" action="/diff" enctype="multipart/form-data"
- style="margin:22px 0 0;padding:16px 18px;border:1px solid #E4E2DC;background:#fff">
-<div style="font-size:13px;font-weight:600;margin-bottom:4px">比你自己手上的两版</div>
-<div style="font-size:12px;color:#8A877F;margin-bottom:10px">
-  第 1 份是原版、第 2 份是变更后（CSV / XLSX）。只比同一项目、同一计价口径的两版，不做跨公司比价。</div>
-<label>原版报价单<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px"></label>
-<label>新版报价单<input type="file" name="files" accept=".csv,.xlsx" required style="font-size:12px"></label>
-<button type="submit" style="margin-left:10px;padding:6px 16px;background:#002FA7;color:#fff;
- border:0;border-radius:2px;font-size:13px;cursor:pointer">对比</button>
+DIFF_FORM = """<form class="followup-form no-print" method="post" action="/diff" enctype="multipart/form-data">
+<p class="form-note">上传同一项目、同一报价方的原版和新版（CSV / XLSX）。</p>
+<label>原版报价单<input type="file" name="files" accept=".csv,.xlsx" required></label>
+<label>新版报价单<input type="file" name="files" accept=".csv,.xlsx" required></label>
+<button type="submit">对比差额</button>
 </form>"""
 
 
@@ -1221,7 +1319,7 @@ def diff_page():
         return _err("对比演示生成失败", str(e), 500)
     banner = ("演示：第 2 份是第一份真实单据（翡翠台 123 行）上构造的 5 处模拟变更——"
               "补 2 项漏项、1 项涨价、1 项增量、删 1 项重复计价。不是真实结算单。")
-    return HTMLResponse(diff_mod.to_html(d, banner=banner, top_html=DIFF_FORM))
+    return _workspace_response(diff_mod.to_html(d, banner=banner, top_html=DIFF_FORM), "diff")
 
 
 @app.post("/diff", response_class=HTMLResponse)
@@ -1229,8 +1327,9 @@ async def diff_upload(files: List[UploadFile] = File(default=None)):
     try:
         result = await _read_quote_uploads(files, 2, _compare_diff_inputs)
     except QuoteUploadError as e:
-        return _quote_upload_error(e)
-    return HTMLResponse(diff_mod.to_html(result, top_html=DIFF_FORM), headers={"Cache-Control": "no-store"})
+        return _quote_upload_error(e, "diff")
+    return _workspace_response(diff_mod.to_html(result, top_html=DIFF_FORM), "diff",
+                               headers={"Cache-Control": "no-store"})
 
 
 @app.get("/perceive", response_class=HTMLResponse)
@@ -1451,14 +1550,22 @@ def api_demo():
     return out
 
 
+def _owned_audit(audit_id):
+    record = store_mod.get_store().get_audit(audit_id)
+    payload = record.get("payload") if record else None
+    if not isinstance(payload, dict) or not _owner.get() or payload.pop("owner", None) != _owner.get():
+        return None
+    return record
+
+
 @app.get("/api/audits")
 def api_audits(limit: int = 50):
-    return JSONResponse({"items": store_mod.get_store().list_audits(max(1, min(limit, 200)))})
+    return JSONResponse({"items": store_mod.get_store().list_audits(max(1, min(limit, 200)), owner=_owner.get())})
 
 
 @app.get("/api/audits/{audit_id}")
 def api_audit_detail(audit_id: str):
-    rec = store_mod.get_store().get_audit(audit_id)
+    rec = _owned_audit(audit_id)
     if not rec:
         return JSONResponse({"error": "not found"}, status_code=404)
     return JSONResponse(rec)
@@ -1467,7 +1574,7 @@ def api_audit_detail(audit_id: str):
 @app.get("/history", response_class=HTMLResponse)
 def history():
     """审计历史：证明 RDS 真的在存业务数据，而不是只开了一台库。"""
-    rows = store_mod.get_store().list_audits(100)
+    rows = store_mod.get_store().list_audits(100, owner=_owner.get())
     tr = []
     for r in rows:
         tr.append(
@@ -1481,8 +1588,7 @@ def history():
                 html_mod.escape(str(r.get("fingerprint") or ""))))
     body = """
 <h1>审计历史</h1>
-<p class="lead">每一次审计的摘要都落库（PostgreSQL / SQLite）。这是「关联 RDS」的业务证据：
-不是开了一台数据库，而是数据真的写进去了、能查、能回看。</p>
+<p class="lead">这里展示本次浏览器会话保存的报告。<a href="/clearance/demo">查看公共演示样例</a></p>
 <table class="s"><tr><th>编号</th><th>时间</th><th>来源</th><th>单据数</th>
 <th>总价</th><th>真实成本</th><th>指纹</th></tr>%s</table>
 <p class="note">只存摘要与结构化判定，不存原始单据文件。数据库状态见 <a href="/health">/health</a>。</p>
@@ -1492,7 +1598,7 @@ def history():
 
 @app.get("/report/{audit_id}", response_class=HTMLResponse)
 def report(audit_id: str):
-    rec = store_mod.get_store().get_audit(audit_id)
+    rec = _owned_audit(audit_id)
     if not rec:
         return _err("没有这条记录", "审计编号不存在，或数据库已重置。", 404)
     docs = rec.get("docs") or []
@@ -1613,11 +1719,6 @@ def _clearance_table(headers, rows, empty):
     return f'<div class="clr-table" tabindex="0"><table class="draft"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
-def _clearance_page(body):
-    head = PAGE.split("<body>", 1)[0].replace("__CSS__", CSS)
-    return HTMLResponse(f"{head}<body>{NAV}{body}</body></html>")
-
-
 def _render_clearance_html(data, source_label="合成三单样例", *, template_key="old_house", scope="full"):
     def cell(value):
         return html_mod.escape(str(value))
@@ -1634,8 +1735,8 @@ def _render_clearance_html(data, source_label="合成三单样例", *, template_
         stats = data["quotes"][r["quote"]]
         url = _followup_link("/followup/request", template_key, scope, stats.get("quote_reference", ""))
         ranks.append(row(
-            r["quote"], f'{r["nominal_total"]:,.2f}', f'+{r["missing_est"]:,.2f}',
-            f'−{r["duplicate_deduct"]:,.2f}', f'{r["true_cost_est"]:,.2f}',
+            r["quote"], f'{r["nominal_total"]:,.2f}', f'{r["true_cost_est"]:,.2f}',
+            f'+{r["missing_est"]:,.2f}', f'−{r["duplicate_deduct"]:,.2f}',
             f'{r["quality_score"]:.1f} / 100',
             f'{exposure[r["open_exposure_level"]]} · {stats["open_clause_ratio"]:.1%}',
             action=f'<a href="{url}" aria-label="生成 {cell(r["quote"])} 的问询单">生成问询单</a>',
@@ -1682,7 +1783,7 @@ def _render_clearance_html(data, source_label="合成三单样例", *, template_
     held_table = _clearance_table(("报价方", "序号", "明细", "单位", "规格工艺", "备注", "暂缓原因"),
                                   held_rows, "当前没有需要暂缓比价的同工序明细。")
     ranking_table = _clearance_table(
-        ("报价方", "原报价 ¥", "补项估算 ¥", "剔重估算 ¥", "调整后估算 ¥", "可核对分", "开口项金额占比", "问询"),
+        ("报价方", "原报价 ¥", "调整后估算 ¥", "补项估算 ¥", "剔重估算 ¥", "可核对分", "开口项金额占比", "问询"),
         ranks, "没有可排序的报价。")
     adjustment_table = _clearance_table(
         ("报价方", "工序", "估算增减 ¥", "计算依据", "序号或参照报价"),
@@ -1693,37 +1794,34 @@ def _render_clearance_html(data, source_label="合成三单样例", *, template_
                 if data["low_price_reversal"] else "")
     alert_html = "".join(alerts) or '<p class="note">当前可比行没有达到 ±40% 的单价偏离阈值。</p>'
     return f"""
-    <style>
-    .clr {{padding-top:36px}}
-    .clr h1 {{font-size:clamp(32px, 5vw, 52px)}}
-    .clr .lead {{margin:10px 0 20px}}
-    .clr .clr-table {{overflow-x:auto}}
-    .clr table.draft {{min-width:660px;font-variant-numeric:tabular-nums}}
-    .clr table.draft th, .clr table.draft td {{padding:10px 8px;overflow-wrap:anywhere}}
-    .clr table.draft tbody tr:nth-child(odd) {{background:#fff}}
-    .clr details {{border:1px solid var(--line);background:#fff;padding:12px 16px;margin:8px 0}}
-    .clr summary {{cursor:pointer;font-weight:600;overflow-wrap:anywhere}}
-    .clr summary strong {{color:var(--red)}}
-    .clr details p, .clr details li {{line-height:1.55;overflow-wrap:anywhere}}
-    .clr-flag {{border-left:3px solid var(--red);padding:8px 12px;background:#fff}}
-    </style>
     <main class="wrap clr">
-      <div class="kicker">{cell(source_label)} · {data['quote_count']} 份报价单</div>
-      <h1>多单清标</h1>
-      <p class="lead">先看调整后的估算，再回到原表逐项确认。</p>
-      <p class="no-print"><a href="#clearance-questions">看清标问询事项</a>　·　<a href="/clearance">上传新报价</a></p>
-      <h2>报价调整明细</h2>
-      {reversal}
-      {ranking_table}
-      <p class="note">调整后估算 = 原报价 + 高置信度补项估算 − 高置信度剔重估算。开口项按已列账面额统计，结算上限由报价方确认。</p>
-      <details><summary>核对补项与剔重依据 · {len(adjustments)} 项</summary>{adjustment_table}</details>
-      <h2 id="clearance-questions">问询清单</h2>
-      <p class="note">序号取自报价单的序号列，未填写时使用解析明细顺序。</p>
-      {review_table}
-      <h2>同口径单价偏离 · {data['unbalanced_count']} 项</h2>
-      <p class="note">至少两家同时满足工序、单位和文本口径条件才比较。每家只取一条明细。显示的偏离基于本次报价，价格差异需结合材料与施工范围确认。</p>
-      {alert_html}
-      <details><summary>暂缓比价的明细 · {len(held_rows)} 行</summary>{held_table}</details>
+      <header class="work-page-head">
+        <p class="work-context">{cell(source_label)} · {data['quote_count']} 份报价单</p>
+        <h1>装修报价对比</h1>
+        <p class="lead">先看调整后的估算，再回到原表逐项确认。</p>
+        <div class="work-actions no-print">
+          <a class="work-button" href="#clearance-questions">看问询事项</a>
+          <a class="work-button secondary" href="/clearance">上传新报价</a>
+        </div>
+      </header>
+      <section class="work-panel rank-panel" aria-labelledby="clearance-totals">
+        <h2 id="clearance-totals">报价调整明细</h2>
+        {reversal}
+        {ranking_table}
+        <p class="note">调整后估算 = 原报价 + 高置信度补项估算 − 高置信度剔重估算。开口项按已列账面额统计，结算上限由报价方确认。</p>
+        <details><summary>核对补项与剔重依据 · {len(adjustments)} 项</summary>{adjustment_table}</details>
+      </section>
+      <section class="work-panel question-panel" aria-labelledby="clearance-questions">
+        <h2 id="clearance-questions">问询清单</h2>
+        <p class="note">序号取自报价单的序号列，未填写时使用解析明细顺序。</p>
+        {review_table}
+      </section>
+      <section class="work-panel" aria-labelledby="clearance-unit-prices">
+        <h2 id="clearance-unit-prices">同口径单价偏离 · {data['unbalanced_count']} 项</h2>
+        <p class="note">至少两家同时满足工序、单位和文本口径条件才比较。每家只取一条明细。显示的偏离基于本次报价，价格差异需结合材料与施工范围确认。</p>
+        {alert_html}
+        <details><summary>暂缓比价的明细 · {len(held_rows)} 行</summary>{held_table}</details>
+      </section>
       <p class="note">清标指纹 <code>{cell(data['clearance_fingerprint'])}</code> · {cell(data['boundary'])}</p>
     </main>
     """
@@ -1734,32 +1832,39 @@ def clearance_upload_page():
     """多单工程清标上传页：支持用户上传 2~4 份 CSV/XLSX 现场跑 C1-C7 清标。"""
     body = """
     <main class="wrap">
-    <h1>多单清标</h1>
-    <p class="lead">上传同一个装修项目的 2–4 份报价单，核对漏项、重复计价、开口条款与同口径单价。</p>
-    <form action="/clearance" method="post" enctype="multipart/form-data" style="margin:18px 0;padding:18px;border:1px solid #DCDCD6;background:#fff">
-      <p><label>选择 2–4 份报价单（CSV / XLSX）：<br><input type="file" name="files" multiple required accept=".csv,.xlsx" style="margin-top:8px"></label></p>
-      <p style="margin-top:12px">
-        <label>户型模板：
+    <header class="work-page-head">
+      <h1>上传装修报价</h1>
+      <p class="lead">选择同一个装修项目的 2–4 份报价单，核对漏项、重复计费和需要问清的费用。</p>
+    </header>
+    <form class="work-panel quote-upload" action="/clearance" method="post" enctype="multipart/form-data">
+      <div class="quote-file">
+        <label for="clearance-files">报价单文件</label>
+        <p id="clearance-files-hint">CSV 或 XLSX，每份不超过 4 MB。请用不同文件名区分报价方。</p>
+        <input id="clearance-files" name="files" type="file" multiple required accept=".csv,.xlsx"
+               aria-describedby="clearance-files-hint">
+      </div>
+      <div class="quote-settings">
+        <label>户型模板
           <select name="template_key">
             <option value="old_house">老房翻新（39 项）</option>
             <option value="new_house">新房毛坯（28 项）</option>
           </select>
         </label>
-        <label style="margin-left:16px">报价范围：
+        <label>报价范围
           <select name="scope">
             <option value="full">全包 / 含主材</option>
             <option value="base">基础施工 / 不含主材</option>
           </select>
         </label>
-      </p>
-      <p style="margin-top:16px">
-        <button type="submit" style="padding:9px 18px;background:#002FA7;color:#fff;border:0;cursor:pointer">开始多单清标</button>
-        <a href="/clearance/demo" style="margin-left:14px">查看合成三单样例 →</a>
-      </p>
+      </div>
+      <div class="work-actions">
+        <button class="work-button" type="submit">开始多单清标</button>
+        <a class="work-button secondary" href="/clearance/demo">查看合成三单样例 <span aria-hidden="true">↗</span></a>
+      </div>
     </form>
     </main>
     """
-    return _clearance_page(body)
+    return _workspace_page(body, "upload")
 
 
 async def _run_uploaded_clearance(files, template_key="old_house", scope="full"):
@@ -1791,15 +1896,25 @@ async def clearance_upload_submit(request: Request, files: List[UploadFile] = Fi
                                   scope: str = Form(default="full")):
     ok, _ = _rate_ok(request, "clearance")
     if not ok:
-        return _err("请求过于频繁", "请稍后再试", 429)
+        return _err("请求过于频繁", "请稍后再试", 429, workspace="upload")
     try:
         data = await _run_uploaded_clearance(files, template_key=template_key, scope=scope)
     except ValueError as e:
-        return _err("清标输入不通过", html_mod.escape(str(e)), 400)
-    response = _clearance_page(_render_clearance_html(
-        data, source_label="用户上传", template_key=template_key, scope=scope))
-    response.headers["Cache-Control"] = "no-store"
-    return response
+        return _err("清标输入不通过", html_mod.escape(str(e)), workspace="upload")
+    comparison = secrets.token_hex(16)
+    _comparison.set(comparison)
+    document = _render_clearance_html(data, source_label="用户上传", template_key=template_key, scope=scope)
+    cache_mod.get_cache().set_json(f"comparison:{_owner.get()}:{comparison}", document, ttl=1800)
+    return _workspace_page(document, "compare")
+
+
+@app.get("/clearance/result", response_class=HTMLResponse)
+def clearance_result():
+    document = cache_mod.get_cache().get_json(f"comparison:{_owner.get()}:{_comparison.get()}")
+    if not document:
+        return _err("无法打开这次对比", "请在上传时使用的浏览器内查看，或重新上传报价。结果保留 30 分钟。",
+                    404, workspace="upload")
+    return _workspace_page(document, "compare")
 
 
 @app.post("/api/clearance")
@@ -1831,7 +1946,7 @@ def clearance_demo():
     _METRICS["clearance_runs"] += 1
     paths = [os.path.join(pipeline.DATA, "samples", fn) for _, fn in SAMPLES]
     data = clearance_mod.clearance_from_paths(paths)
-    return _clearance_page(_render_clearance_html(data))
+    return _workspace_page(_render_clearance_html(data), "compare")
 
 
 if __name__ == "__main__":

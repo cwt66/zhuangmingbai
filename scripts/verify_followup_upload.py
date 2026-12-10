@@ -237,6 +237,22 @@ def self_test():
     expect("五份真实报价另存为 XLSX 后量价明细、汇总和对账一致",
            _matches_original_amounts(main, Path(main.pipeline.DATA) / "real"))
 
+    with TemporaryDirectory() as directory:
+        store = main.store_mod.Store(url="sqlite:///" + str(Path(directory) / "audit.db"))
+        own = store.save_audit({"payload": {"owner": "first"}})
+        other = store.save_audit({"payload": {"owner": "second"}})
+        legacy = store.save_audit({})
+        token = main._owner.set("first")
+        try:
+            with patch.object(main.store_mod, "get_store", return_value=store):
+                records = json.loads(main.api_audits().body)["items"]
+                expect("历史列表仅显示当前会话的报告", [item["id"] for item in records] == [own])
+                expect("详情隔离其他会话和无归属的历史记录",
+                       main.api_audit_detail(own).status_code == 200 and
+                       all(main.api_audit_detail(key).status_code == 404 for key in (other, legacy)))
+        finally:
+            main._owner.reset(token)
+
     failed = [x for x in results if x["status"] != "pass"]
     return {"self_test": "PASS" if not failed else "FAIL",
             "checks": len(results), "passed": len(results) - len(failed),

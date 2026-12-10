@@ -1,0 +1,14 @@
+:root {
+  --paper: #f7f7ef;
+  --ink: #20332d;
+  --teal: #21564e;
+  --teal-hover: #153f39;
+  --muted: #40564c;
+  --rule: #c9d2c6;
+  --amber-ink: #6c491b;
+  --amber-paper: #f4e9d3;
+  --surface: #fffefa;
+  --soft-teal: #e7f0e8;
+  --font-ui: Inter, "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --font-title: "Noto Serif SC", "Songti SC", "STSong", SimSun, serif;
+}

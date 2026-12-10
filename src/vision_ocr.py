@@ -25,6 +25,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(BASE, "scripts", "bin", "vision_ocr")
@@ -46,7 +47,7 @@ def binary_path():
 
 
 def available():
-    if os.uname().sysname != "Darwin":
+    if sys.platform != "darwin":
         return False, "仅 macOS 支持本地 Vision OCR"
     p = binary_path()
     if not p:

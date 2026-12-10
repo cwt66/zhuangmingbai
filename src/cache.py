@@ -29,6 +29,7 @@ class Cache:
         self.kind = "memory"
         self.degraded = None
         self._data = {}
+        self._next_cleanup = 0.0
         # RLock：rate_limit / acquire 会在持锁时调用 _mem_get/_mem_set（也会拿锁）。
         # 用普通 Lock 会自锁死——测试会把这种问题抓出来，线上就是整个 Demo 卡住。
         self._lock = threading.RLock()
@@ -59,7 +60,13 @@ class Cache:
 
     def _mem_set(self, key, value, ttl):
         with self._lock:
-            self._data[key] = (value, time.time() + ttl if ttl else 0)
+            now = time.time()
+            if now >= self._next_cleanup:
+                expired = [k for k, (_, deadline) in self._data.items() if deadline and deadline <= now]
+                for stale in expired:
+                    del self._data[stale]
+                self._next_cleanup = now + 60
+            self._data[key] = (value, now + ttl if ttl else 0)
 
     def get_json(self, key):
         try:

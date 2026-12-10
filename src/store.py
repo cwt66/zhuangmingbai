@@ -217,11 +217,19 @@ class Store:
             self.degraded = "写入审计记录失败：%s" % e
         return aid
 
-    def list_audits(self, limit=50):
+    def list_audits(self, limit=50, *, owner=None):
+        where = ""
+        params = (int(limit),)
+        if owner is not None:
+            if not owner:
+                return []
+            field = "payload::jsonb ->> 'owner'" if self.kind == "postgres" else "json_extract(payload, '$.owner')"
+            where = " WHERE " + field + " = ?"
+            params = (owner, int(limit))
         rows = self._execute(
             "SELECT id, created_at, source, template_key, scope, doc_count, docs, total,"
             " missing_cost, duplicate_cut, effective, fingerprint"
-            " FROM audits ORDER BY created_at DESC LIMIT ?", (int(limit),))
+            " FROM audits" + where + " ORDER BY created_at DESC LIMIT ?", params)
         out = []
         for r in rows:
             d = dict(r)
