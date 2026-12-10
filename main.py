@@ -59,7 +59,7 @@ from src import bid_clearance as clearance_mod  # noqa: E402
 import time as _time_mod  # noqa: E402
 fmt_money = pipeline.fmt_money
 
-app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.1")
+app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.3")
 logger = logging.getLogger(__name__)
 mimetypes.add_type("image/webp", ".webp")
 app.mount("/assets", StaticFiles(directory=os.path.join(WEB_DIR, "assets")), name="assets")
@@ -86,9 +86,13 @@ async def workspace_session(request: Request, call_next):
     try:
         response = await call_next(request)
         if fresh:
+            fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+            is_https = request.url.scheme == "https" or fwd_proto == "https"
             response.set_cookie("zmb_session", token, httponly=True, samesite="lax",
-                                secure=request.url.scheme == "https")
+                                secure=is_https)
         response.headers["Cache-Control"] = "private, no-store"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
         return response
     finally:
         _comparison.reset(comparison)
