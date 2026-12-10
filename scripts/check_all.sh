@@ -142,9 +142,11 @@ echo "== 19/20 评委复验页一致性（11 页 + 台账绑定 + 双向断言�
 "$PY" src/batch_inquiry.py --self-test --json | "$PY" -c \
   "import sys,json;d=json.load(sys.stdin);print('  三家对照双向断言 %s（%d/%d）' % (d['self_test'],d['passed'],d['checks']));sys.exit(0 if d['self_test']=='PASS' else 1)"
 
-# 多单工程清标（C1–C7）+ MCP 4 工具自握手：扩展能力同步进 CI，不触碰内核冻结指纹。
+# 多单工程清标（C1–C7）+ MCP 4 工具自握手 + 证据分 ECE 校准：扩展能力同步进 CI，不触碰内核冻结指纹。
 "$PY" src/bid_clearance.py --self-test --json | "$PY" -c \
   "import sys,json;d=json.load(sys.stdin);print('  多单工程清标双向断言 %s（%d/%d）' % (d['self_test'],d['passed'],d['checks']));sys.exit(0 if d['self_test']=='PASS' else 1)"
+"$PY" eval/evidence_calibration.py --self-test --json | "$PY" -c \
+  "import sys,json;d=json.load(sys.stdin);s=d['n4_summary'];print('  证据强度 ECE 校准 %s（%d/%d｜auto=%.3f vs 非auto=%.3f｜ECE=%.4f→LOGO=%.4f）' % (d['self_test'],d['passed'],d['checks'],s['auto_precision'],s['non_auto_precision'],s['raw_ece'],s['logo_ece']));sys.exit(0 if d['self_test']=='PASS' else 1)"
 "$PY" mcp_server.py --self-test | "$PY" -c \
   "import sys,json;d=json.load(sys.stdin);print('  MCP Server 自握手 %s（%d 工具 / 清标不平衡 %s 项）' % ('PASS' if d.get('handshake') and d.get('clearance_fingerprint') else 'FAIL',d.get('tools',0),d.get('clearance_unbalanced')));sys.exit(0 if d.get('handshake') and d.get('clearance_fingerprint') else 1)"
 

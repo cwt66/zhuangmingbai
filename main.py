@@ -59,7 +59,7 @@ from src import bid_clearance as clearance_mod  # noqa: E402
 import time as _time_mod  # noqa: E402
 fmt_money = pipeline.fmt_money
 
-app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.3")
+app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.4")
 logger = logging.getLogger(__name__)
 mimetypes.add_type("image/webp", ".webp")
 app.mount("/assets", StaticFiles(directory=os.path.join(WEB_DIR, "assets")), name="assets")
@@ -275,7 +275,7 @@ def _page(body: str = "") -> str:
 
 
 def _sub_page(body: str) -> HTMLResponse:
-    return HTMLResponse(_page(body))
+    return _workspace_page(body, "audit")
 
 
 WORKSPACE_STEPS = (
@@ -1358,7 +1358,7 @@ def perceive_page():
     status.append('<li>本地 OCR（macOS Vision）：%s</li>' % (
         "可用 — 图片不出本机，识别结果会过 critic" if has_vision else
         "不可用 — %s" % vision_info))
-    html = _page("""
+    return _sub_page("""
 <h1>图片识别 → 审计</h1>
 <p class="lead">上传一张报价单照片。识别只负责「看见」，判断仍走规则——两层分开，才能分开定位错误。</p>
 <form method="post" action="/perceive" enctype="multipart/form-data" class="card">
@@ -1385,7 +1385,6 @@ def perceive_page():
 <ul class="plain">""" + "".join(status) + """</ul>
 <p class="note">识别失败会<strong>明确报错</strong>，不会拿空结果往下走——空表被判成「没有漏项」是最危险的失败方式。</p>
 """)
-    return HTMLResponse(html)
 
 
 @app.post("/perceive", response_class=HTMLResponse)
