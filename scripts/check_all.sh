@@ -59,13 +59,14 @@ echo "== 11/20 检测下限（单行/累计两维）"
 grep -E "^\*\*|盲区确认|最严重" /tmp/zmb_detection_floor.out || true
 
 # 负向知识库：不判什么、为什么。每次重建，防止它和代码漂开。
-echo "== 12/20 负向知识库（13 条不判 + 10 条测试锁 + 1 条已知拦不住）"
+echo "== 12/20 负向知识库（13 条不判 + 11 条测试锁）"
 "$PY" scripts/na_report.py --out out/not_applicable.md
 
 # 红队：主动攻击自己的引擎。得手的写进工单，不藏。
 # 这步不 fail —— 它的价值是「如实报告」，不是「全部拦住」。
-echo "== 13/20 红队自测（8 招攻击，7 招拦住）"
-"$PY" eval/redteam.py | tail -6
+echo "== 13/20 红队自测（8 个固定样例，逐项复算）"
+"$PY" eval/redteam.py | tail -10
+"$PY" scripts/verify_unit_review.py
 
 # 码道 Skill 运行证据：会话里写的每个数字都要能被复算。
 # 证据在提交包（不随仓库发布），干净 clone 里没有 → 默认只报「待采集」。

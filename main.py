@@ -59,7 +59,7 @@ from src import bid_clearance as clearance_mod  # noqa: E402
 import time as _time_mod  # noqa: E402
 fmt_money = pipeline.fmt_money
 
-app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.4")
+app = FastAPI(title="装明白 · 神经符号确定性审计", version="0.6.5")
 logger = logging.getLogger(__name__)
 mimetypes.add_type("image/webp", ".webp")
 app.mount("/assets", StaticFiles(directory=os.path.join(WEB_DIR, "assets")), name="assets")
@@ -1759,8 +1759,8 @@ def _render_clearance_html(data, source_label="合成三单样例", *, template_
             adjustments.append(row(r["quote"], a["item"], f'{a["delta"]:+,.2f}', a["basis"],
                                    "、".join(map(str, a["rows"])) or refs or "查对应工序参照价"))
         for a in stats["unit_dim_alerts"]:
-            checks.append(row(r["quote"], a["row"], a["item"], f'{a["actual_unit"]} → {a["expected_unit"]}',
-                              "确认实际计价单位与工程量，请报价方修订该行。"))
+            checks.append(row(r["quote"], a["row"], a["item"], f'原单 {a["actual_unit"]}，常用 {a["expected_unit"]}',
+                              "请确认计价单位、工程量与单价。如按其他口径计费，请列明折算依据。"))
         for a in stats["zero_price_alerts"]:
             checks.append(row(r["quote"], a["row"], a["item"], f'单价 {a["unit_price"]:,.2f} 元',
                               "确认是否已包含在总价、确属赠送，或将另行收费。"))

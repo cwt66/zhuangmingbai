@@ -127,11 +127,11 @@
    "type": "unit_anomaly",
    "enabled": true,
    "then": {
-    "conclusion": "面积/长度类工序按「项」报价，工程量不可核",
+    "conclusion": "按项报价或面积与长度口径冲突，需核对计价依据",
     "severity": "medium",
     "evidence": {
      "basis": "本体默认单位 {default_unit}",
-     "formula": "unit=项 且 default_unit ∈ {㎡,m}"
+     "formula": "面积或长度工序按项计价，或有明确依据的面积与长度混用"
     }
    },
    "strength": 0.75

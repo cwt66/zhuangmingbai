@@ -4,14 +4,14 @@
     "doc": "深圳新新·诊所装饰（公开 PDF）",
     "template_key": "new_house",
     "scope": "full",
-    "git_commit": "09b3216",
-    "created_at": "2026-11-07 17:14:58",
-    "fingerprint": "3d33c49caf60f48d",
+    "git_commit": "f360606+local",
+    "created_at": "2026-12-12 19:25:06",
+    "fingerprint": "0a9a13c8d5b60b4b",
     "hashes": {
       "data": "28f45cc9e57b6d7f",
       "template": "ac907aae6c55f0ef",
       "ontology": "f22bb82ae253f42f",
-      "rules": "2a00875c1be6415b",
+      "rules": "16bdf60b1b7ad286",
       "coverage": "a687c69917c45cc4"
     }
   },
@@ -52,7 +52,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "闭水"
@@ -66,7 +66,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "打压",
@@ -81,7 +81,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": []
       }
@@ -128,7 +128,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": []
       }
@@ -150,7 +150,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "门槛"
@@ -164,7 +164,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "窗台"
@@ -243,7 +243,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "门套"
@@ -257,7 +257,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "基层处理",
@@ -324,7 +324,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "界面剂"
@@ -383,7 +383,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "管理费"
@@ -409,7 +409,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": []
       }

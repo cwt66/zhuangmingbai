@@ -136,7 +136,7 @@ def export_pdf(path, quotes, res, source="", fingerprint=""):
 
     # 总览
     story.append(Paragraph("一、总览", st["h2"]))
-    rows = [["单据", "报价(元)", "漏项补项", "重复剔除", "真实成本", "漏项", "重复"]]
+    rows = [["单据", "报价(元)", "补项估算", "重复核减", "调整后估算", "漏项", "重复"]]
     for q in quotes:
         r = res[q["label"]]
         rows.append([q["label"], _money(q["total"]), _money(r["missing_cost"]),
@@ -144,16 +144,25 @@ def export_pdf(path, quotes, res, source="", fingerprint=""):
                      str(len(r["missing"])), str(len(r["duplicates"]))])
     story.append(_table(rows, [W * x for x in (.24, .15, .14, .14, .15, .09, .09)], st))
     story.append(Paragraph(
-        "口径：漏项补项=按同批报价横向参照补齐要花的钱（不是省钱）；重复剔除=可砍掉的重复项；"
-        "真实成本=总价+漏项−重复；风险敞口单列不计入。", st["note"]))
+        "调整后估算 = 原报价 + 自动档补项估算 − 自动档重复核减。补项参考同批报价或参照价库，"
+        "开口条款单列。估算仅供比较，实际费用以双方确认的施工范围和合同为准。", st["note"]))
 
     for q in quotes:
         r = res[q["label"]]
         story.append(Paragraph("二、%s 明细" % _esc(q["label"]), st["h2"]))
+        checks = [x for x in r.get("risks", []) if x.get("expected_unit")]
+        if checks:
+            urows = [["序号", "计量口径待核对", "原单", "常用单位"]]
+            for x in checks:
+                urows.append([x["line"], x["concept"], x["actual_unit"], x["expected_unit"]])
+            story.append(_table(urows, [W * x for x in (.14, .50, .16, .20)], st))
+            story.append(Paragraph("请确认工程量、单价和折算依据。未按常用单位自动换算。", st["note"]))
         if r.get("missing"):
             mrows = [["漏项工序", "参照金额", "参照来源", "档位"]]
             for m in r["missing"]:
                 src = "、".join(x["quote"] for x in (m.get("ref_source") or [])) or "无参照"
+                if m.get("ref_basis") == "hold":
+                    src = m["evidence"]["basis"]
                 mrows.append([m["concept"], _money(m.get("ref_amount")) if m.get("ref_amount") else "—",
                               src, m.get("tier", "")])
             story.append(_table(mrows, [W * x for x in (.3, .17, .38, .15)], st))

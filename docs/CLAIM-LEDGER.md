@@ -116,7 +116,7 @@ C14 宣称 arm64，实测 x86_64 —— 数字漂了
 | `withdrawn` | 测试数 145→205→221→224→264；自检 12→17 步；OBS「永久」改口 |
 | `false_positive` | 冻结基线「5/5 已入库」实为 clone 只有 3/5；10 页复验页 PDF 全是同一页 |
 | `false_alarm` | 把 `not subscribed` 误判成「签名实现写错了」 |
-| `known_unfixed` | 红队 A3「㎡ 写成 m」得手，不硬修，配一条断言它拦不住的测试 |
+| `known_unfixed` | 历史记录 H07 保留当时 A3 漏报。当前版本对明确的面积与长度冲突提示复核，进展见单位量纲归一化说明 |
 | `missed_prediction` | 「13 条规则都在起作用」被第一次变异测试 18/47 当场证伪 |
 
 另有 `predictions` 3 条，**`miss: true` 永久保留**：

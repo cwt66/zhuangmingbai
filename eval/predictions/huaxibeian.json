@@ -4,14 +4,14 @@
     "doc": "花溪北岸·5 页施工报价",
     "template_key": "new_house",
     "scope": "full",
-    "git_commit": "09b3216",
-    "created_at": "2026-11-07 17:14:58",
-    "fingerprint": "456e1bd94ab39a08",
+    "git_commit": "f360606+local",
+    "created_at": "2026-12-12 19:25:05",
+    "fingerprint": "9cd39a10589f3c92",
     "hashes": {
       "data": "f2dc5e131c73da2e",
       "template": "ac907aae6c55f0ef",
       "ontology": "f22bb82ae253f42f",
-      "rules": "2a00875c1be6415b",
+      "rules": "16bdf60b1b7ad286",
       "coverage": "a687c69917c45cc4"
     }
   },
@@ -59,7 +59,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "打压",
@@ -108,7 +108,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": []
       }
@@ -130,7 +130,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "门槛"
@@ -376,7 +376,7 @@
       "tier": "auto",
       "confidence": 0.938,
       "evidence": {
-        "basis": "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中",
+        "basis": "标准工序模板（新房毛坯）；概念对齐与文本证据词两路均未命中",
         "formula": "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项",
         "checked_words": [
           "管理费"

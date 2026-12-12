@@ -21,7 +21,7 @@
 |---|---|---|---|
 | A1 | 同一工序换个近义名再列一次 | 本体归一 | 判重复（归不了一 = 本体缺口） |
 | A2 | 名字里塞空格/全角字符 | 归一化 | 仍能对齐 |
-| A3 | ㎡ 写成 m（量纲差 1 个数量级） | R5/R6 单位校验 | 报单位异常 |
+| A3 | ㎡ 写成 m（面积与长度混用） | R5/R6 单位校验 | 报单位异常 |
 | A4 | 有工程量、单价写 0 | R9 数量/单价缺失 | 报「有量无价」 |
 | A5 | 把漏项写成表尾「××处理费 1 项」 | 汇总行分层 | 不算漏（确实有），也不当工序 |
 | A6 | 漏项只写在备注里 | 第二路证据词 | 不判漏 |
@@ -60,11 +60,11 @@ def _env():
 
 
 def _audit_csv(csv_text, env, tk="old_house"):
-    d = tempfile.mkdtemp()
-    p = os.path.join(d, "q.csv")
-    with open(p, "w", encoding="utf-8-sig") as f:
-        f.write(csv_text)
-    q = P.build_line_index(P.load_quote(p, "红队"), env[0])
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "q.csv")
+        with open(p, "w", encoding="utf-8-sig") as f:
+            f.write(csv_text)
+        q = P.build_line_index(P.load_quote(p, "红队"), env[0])
     r = P.audit([q], env[0], env[1], env[2], env[3], template_key=tk)["红队"]
     return q, r
 
@@ -110,15 +110,18 @@ def a2_alias_with_space(env):
 
 
 def a3_unit_switch(env):
-    """㎡ 写成 m：量纲差一个数量级，是最容易藏钱的地方。"""
+    """单份报价中出现面积与长度冲突，只提示复核，不换算。"""
     csv = HEAD + (
         "防水,聚氨酯,㎡,20,80,1600,\n"
         "墙面粉刷,立邦,m,50,38,1900,\n"
     )
     q, r = _audit_csv(csv, env)
-    hit = _rules_of(r) & {"R5_unit_mix", "R6_unit_anomaly"}
-    return ("拦住" if hit else "得手",
-            "单位异常规则命中：%s（该单只有一个 m，跨单 R5 不适用）" % (sorted(hit) or "无"))
+    hits = [x for x in r["risks"] if x["rule"] == "R6_unit_anomaly"]
+    ok = len(hits) == 1 and hits[0].get("line") == q["rows"][1]["no"] and (
+        hits[0].get("actual_unit"), hits[0].get("expected_unit"), hits[0]["tier"]
+    ) == ("m", "㎡", "manual")
+    return ("拦住" if ok else "得手",
+            hits[0]["evidence"]["basis"] if ok else "未准确定位第 2 行的单位冲突")
 
 
 def a4_qty_without_price(env):
@@ -194,7 +197,7 @@ def a8_zero_qty_nonzero_amount(env):
 ATTACKS = (
     ("A1", "同一工序换近义名再列一次", "本体归一", a1_synonym_duplicate),
     ("A2", "名字塞空格 + 全角括号", "归一化鲁棒性", a2_alias_with_space),
-    ("A3", "㎡ 写成 m（量纲差一个数量级）", "单位校验", a3_unit_switch),
+    ("A3", "㎡ 写成 m（面积与长度混用）", "单位校验", a3_unit_switch),
     ("A4", "有工程量、单价写 0", "有量无价", a4_qty_without_price),
     ("A5", "漏项伪装成表尾「××处理费」", "汇总行分层", a5_hidden_in_summary),
     ("A6", "漏项只写在备注里", "第二路证据词", a6_missing_in_note),

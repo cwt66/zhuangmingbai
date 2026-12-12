@@ -28,7 +28,7 @@ def build():
     lines.append("# 负向知识库：我们明确「不判」的 13 件事")
     lines.append("")
     lines.append("> 与 `data/rules_v0.json` 互为补集——那份说判什么，这份说不判什么、为什么。")
-    lines.append("> 每条都有可执行验证（`tests/test_not_applicable.py`）；改坏了测试会红。")
+    lines.append("> 测试入口见各项 guard，单位对照见 `tests/test_redteam.py`。")
     lines.append("")
     lines.append("## 为什么记这个")
     lines.append("")

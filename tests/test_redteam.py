@@ -1,16 +1,5 @@
 # -*- coding: utf-8 -*-
-"""红队结果的锁：8 招里有 7 招必须被拦住，剩下 1 招要**明确承认**它拦不住。
-
-## 为什么失败也要写进测试
-
-A3（㎡ 写成 m）我们没有修，因为 `m` 是合法单位（延米），强行判会误伤。
-把「拦不住」写成一条**断言拦不住**的测试，有两个作用：
-
-1. 防止有人好心办坏事——为了让 A3 变绿而加一条粗暴规则，会打出成片误报；
-2. 它是一条诚实的记录：**这个边界我们知道，且知道为什么先不补**。
-
-一条「已知拦不住」的测试，比一条删除掉的失败用例诚实得多。
-"""
+"""逐项锁定红队样例和容易误报的正常对照。"""
 import json
 import os
 import sys
@@ -33,7 +22,7 @@ class _Base(unittest.TestCase):
 
 
 class TestBlocked(_Base):
-    """7 招必须被拦住。任何一条变红，说明有人把防线拆了。"""
+    """检查每个样例对应的实际证据。"""
 
     def test_A1_synonym_duplicate(self):
         """换个近义名再列一次 → 要归到同一概念，并判重复。"""
@@ -73,18 +62,45 @@ class TestBlocked(_Base):
         self.assertEqual(verdict, "拦住", detail)
 
 
-class TestKnownGap(_Base):
-    """A3 是**已知拦不住**的。这里断言它拦不住，而不是假装它被拦住了。"""
+    def test_A3_unit_switch(self):
+        """定位单位冲突，保留正常延米计价，并验证改价问询。"""
+        import inquiry
+        import followup
+        import bid_clearance
 
-    def test_A3_unit_switch_is_known_gap(self):
-        """`㎡` 写成 `m` 单份单据里不报——因为 m 是合法单位（延米）。
-
-        要判它需要「工序 → 标准单位」的知识表，成本高且容易误伤
-        （有些工序确实可以按延米报）。所以先记为边界，写在 negative KB 的 NA13。
-        """
         verdict, detail = RT.a3_unit_switch(self.env)
-        self.assertEqual(verdict, "得手", detail)
-        self.assertIn("无", detail)
+        self.assertEqual(verdict, "拦住", detail)
+        for name, unit, expected in [
+            ("墙面粉刷", "m", "㎡"), ("天花粉刷（两遍）", "延长米", "㎡"),
+            ("乳胶漆", "Ｍ", "㎡"), ("踢脚线", "ｍ²", "m"),
+            ("柜体定制", "延米", None), ("吊柜", "M", None), ("美缝", "米", None),
+            ("墙面粉刷", "Ｍ ２", None), ("地面找平", "平方", None),
+            ("踢脚线", "延长米", None), ("墙面找平", "未知", None),
+            ("打拆墙体", "m", None), ("未知施工", "m", None),
+        ]:
+            with self.subTest(name=name, unit=unit):
+                q, r = RT._audit_csv(RT.HEAD + f"{name},常规,{unit},50,38,1900,\n", self.env)
+                risks = [x for x in r["risks"] if x.get("expected_unit")]
+                self.assertEqual([x["expected_unit"] for x in risks], [expected] if expected else [])
+                self.assertEqual(q["total"], 1900)
+                result = bid_clearance.analyze_clearance([q], audit_result={}, onto=self.env[0])
+                alerts = result["quotes"]["红队"]["unit_dim_alerts"]
+                self.assertEqual([x["expected_unit"] for x in alerts], [expected] if expected else [])
+
+        q, r = RT._audit_csv(RT.HEAD + "墙面粉刷,立邦,m,50,38,1900,\n", self.env)
+        self.assertIn("计量口径待核对", P.build_html([q], {"红队": r}))
+        paint = next(m for m in r["missing"] if m["cid"] == "topcoat")
+        self.assertIsNone(paint["ref_amount"])
+        self.assertEqual(paint["tier"], "review")
+        forecast = next(x for x in r["addon_forecast"]["items"] if x["id"] == "af_missing_topcoat")
+        self.assertIsNone(forecast["amount_range"])
+        inq = inquiry.build(q, r)
+        for unit, amount, status in [("m", 1900, "open"), ("M²", 1900, "resolved"),
+                                      ("平方米", 1750, "unknown"), ("项", 1900, "unknown")]:
+            with self.subTest(after=unit):
+                new, result = RT._audit_csv(RT.HEAD + f"墙面粉刷,立邦,{unit},50,38,{amount},\n", self.env)
+                out = followup.check(inq, new, result, before_res=r)
+                self.assertEqual([x["status"] for x in out["items"] if x["kind"] == "unit_review"], [status])
 
 
 class TestConfusable(unittest.TestCase):

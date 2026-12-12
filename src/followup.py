@@ -102,8 +102,32 @@ def _judge(item, rows, before_rows, after_rows, after_res):
     cid = item.get("cid")
     recon = after_res.get("recon") or {}
 
+    if kind == "unit_review":
+        # 单位可以改，行号可以重排。仅用唯一的同名、同规格行核销，不能靠空 cid 匹配。
+        key = _line_identity(item)[:2]
+        originals = [r for r in before_rows if _line_identity(r)[:2] == key]
+        matches = [r for r in after_rows if _line_identity(r)[:2] == key]
+        if len(matches) != 1 or len(originals) > 1 or not key[0]:
+            return "unknown", "同名同规格的明细缺失或不唯一，请人工确认施工范围"
+        row = matches[0]
+        actual = pipeline.pricing_unit(row.get("unit"))
+        expected = pipeline.pricing_unit(item.get("expected_unit"))
+        source = f'新版序号 {row["no"]}，单位「{row.get("unit") or "未列"}」'
+        if actual not in {"㎡", "m"} or expected not in {"㎡", "m"}:
+            return "unknown", source + "，请人工确认计量方式"
+        if actual != expected:
+            return "open", source + "，仍需核对折算依据"
+        delta = pipeline.line_arithmetic_difference(row)
+        if (delta is None or not math.isfinite(delta) or abs(delta) > 1 or row["amount"] <= 0
+                or any(word in pipeline._row_text(row) for word in PROVISIONAL)):
+            return "unknown", source + "，工程量、金额或计价范围仍待确认"
+        return "resolved", source + "，单位已与参考口径一致，数量和单价可复算"
+
     if kind == "missing":
         rs = rows.get(cid) or []
+        if cid and any(x.get("cid") == cid and x.get("expected_unit")
+                       for x in after_res.get("risks", [])):
+            return "unknown", "新版序号 %s 的计量单位仍待核对" % _lines_of(rs)
         if not rs:
             # 宁可漏判也不替对方说「补过了」：概念对不上时交给人工
             return "open", "新版未找到同一概念（%s）的条目；若对方换了写法，请人工核对" % (cid or "—")

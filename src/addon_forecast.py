@@ -74,12 +74,15 @@ def forecast(res, reference_prices_path=None):
     for m in res.get("missing") or []:
         cid = m.get("cid") or ""
         amt = m.get("ref_amount")
-        lo_hi, basis = _range_for(cid, amt, book)
+        if m.get("ref_basis") == "hold":
+            lo_hi, basis = None, "施工范围或计量方式待核对，暂不估价"
+        else:
+            lo_hi, basis = _range_for(cid, amt, book)
         ev = m.get("evidence") or {}
         items.append({
             "id": "af_missing_" + cid,
             "kind": "missing_priced" if amt else "missing_process",
-            "title": "漏项：%s" % m.get("concept", cid),
+            "title": ("待确认：" if m.get("ref_basis") == "hold" else "漏项：") + m.get("concept", cid),
             "concept": m.get("concept", cid),
             "tier": m.get("tier"),
             "severity": "high" if amt else "medium",

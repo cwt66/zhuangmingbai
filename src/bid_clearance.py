@@ -5,7 +5,7 @@
 ----
 内核 13 条规则（data/rules_v0.json）负责单份报价单的确定性审计并锁定冻结指纹；
 本模块在内核输出之上做「跨多单清标（Bid Clearance）」与「报价可核对质量分」分析，
-完全解耦、零修改内核指纹，覆盖工程清标 6 项高频核验：
+与单单审计共用单位判据，覆盖工程清标 7 项高频核验：
 
   C1 不平衡报价预警（Unbalanced Bid）：同工序、同单位、同文本口径跨 >=2 家报价时，单价偏离中位数 >= 40%
   C2 零/负单价红线（Zero / Negative Price）：单价 <= 0 或合价 < 0 且非明确赠送项
@@ -13,7 +13,7 @@
   C4 开口条款敞口占比（Open-Clause Exposure）：含「按实结算/暂定/另计」等表述的行项金额占比
   C5 真实成本排序（True-Cost Ranking）：名义总价 vs 补漏 + 剔重后的真实成本与低价反超识别
   C6 可核对质量分（Auditability Quality Score, 0-100）：对齐率/单位规范/开口率/算术零误差
-  C7 单单量纲错写红线（Unit Dimension Mismatch）：单份单据内将面积工序（㎡）错写成长度（m/米）或反向错写（补齐红队 A3 盲区）
+  C7 计量口径复核（Unit Dimension Mismatch）：识别有明确依据的面积与长度冲突，保留原报价
 
 边界声明：质量分度量「报价单有多透明、多可核对」，**不判断市场价贵不贵**。
 
@@ -52,30 +52,7 @@ OPEN_CLAUSE_KEYWORDS = (
     "以实际为准", "多退少补", "另计", "实测", "另算",
 )
 GIFT_KEYWORDS = ("赠送", "免费", "含在总价", "优惠减免", "免收")
-AREA_UNITS = {"㎡", "m2", "m²", "平米", "平方米", "平方"}
-LENGTH_UNITS = {"m", "米", "延米", "延长米"}
 UNBALANCED_RATIO = 0.40  # 偏离跨单中位数 >= 40% 触发不平衡报价预警
-
-
-def _concept_default_unit(onto, cid):
-    if not cid:
-        return ""
-    for attr in ("items", "concepts", "by_id"):
-        table = getattr(onto, attr, None)
-        if isinstance(table, dict) and cid in table:
-            entry = table[cid]
-            if isinstance(entry, dict):
-                return str(entry.get("u") or entry.get("unit") or "").strip()
-    return ""
-
-
-def _unit_dim(u):
-    u_low = str(u or "").strip().lower()
-    if u_low in AREA_UNITS or u in AREA_UNITS:
-        return "area"
-    if u_low in LENGTH_UNITS or u in LENGTH_UNITS:
-        return "length"
-    return ""
 
 
 def _safe_float(val, default=0.0):
@@ -145,6 +122,27 @@ def _load_engine_assets():
     return onto, templates, rules, coverage
 
 
+def _audit_input(quote, label, onto):
+    """统一内核行与清标简写行的字段，保留原单汇总和对账信息，不修改调用方数据。"""
+    rows = []
+    for i, raw in enumerate(quote.get("rows") or quote.get("items") or [], 1):
+        qty = _safe_float(raw.get("qty"))
+        price = _safe_float(raw.get("unit_price") if raw.get("unit_price") is not None else raw.get("price"))
+        rows.append({
+            **raw, "no": str(raw.get("row") or raw.get("no") or i),
+            "name": str(raw.get("name") or raw.get("item") or "").strip(),
+            "spec": str(raw.get("spec") or "").strip(), "unit": str(raw.get("unit") or "").strip(),
+            "note": str(raw.get("note") or raw.get("remark") or "").strip(),
+            "qty": qty, "price": price, "amount": _safe_float(raw.get("amount"), round(qty * price, 2)),
+        })
+    summaries = quote.get("summary_rows") or []
+    return pipeline.build_line_index({
+        **quote, "label": label, "rows": rows, "summary_rows": summaries,
+        "total": round(sum(r["amount"] for r in rows), 2),
+        "recon": quote.get("recon") or pipeline.reconcile(rows, summaries),
+    }, onto)
+
+
 def analyze_clearance(quotes, audit_result=None, onto=None):
     """对 2~N 份已解析的 Quote 对象执行清标分析。
 
@@ -153,7 +151,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
     quotes : list[dict]
         每份单据包含 {"name": str, "items": list[dict]}，与 pipeline.load_quote 格式一致。
     audit_result : dict | None
-        若已跑过 pipeline.audit_quotes，可直接传入复用；否则内部按默认配置运行。
+        若已跑过 pipeline.audit，可直接传入复用；否则内部按默认配置运行。
     onto : pipeline.Ontology | None
         可选工序本体实例。
     """
@@ -168,13 +166,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
         if onto is None:
             onto = loaded_onto
         if audit_result is None:
-            indexed = [
-                q if "index" in q else pipeline.build_line_index(
-                    {"label": q.get("label") or q.get("name") or "quote", "rows": q.get("rows") or q.get("items") or []},
-                    onto,
-                )
-                for q in quotes
-            ]
+            indexed = [_audit_input(q, label, onto) for q, label in zip(quotes, labels)]
             audit_result = pipeline.audit(indexed, onto, templates, rules, coverage)
 
     # 1. 收集每份报价单的归一化行项与概念单价分布
@@ -184,6 +176,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
     for q, qname in zip(quotes, labels):
         items = q.get("rows") or q.get("items") or []
         total_amount = 0.0
+        signed_total = 0.0
         open_clause_amount = 0.0
         open_clause_rows = []
         zero_price_rows = []
@@ -203,6 +196,7 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
             unit_price = _safe_float(it.get("unit_price") if it.get("unit_price") is not None else it.get("price"), 0.0)
             amount = _safe_float(it.get("amount"), round(qty * unit_price, 2))
             total_amount += max(amount, 0.0)
+            signed_total += amount
 
             full_text = f"{name} {spec} {note}"
             hit_kw = [k for k in OPEN_CLAUSE_KEYWORDS if k in full_text]
@@ -210,28 +204,22 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
 
             # 本体对齐
             cid, align_conf, _ = onto.align(name)
+            expected_u = pipeline.conflicting_unit(
+                {"name": name, "unit": unit, "cid": cid, "align_conf": align_conf}, onto)
+            if expected_u:
+                unit_dim_alerts.append({
+                    "rule_id": "C7_unit_dimension_mismatch", "quote": qname,
+                    "row": row_no, "cid": cid, "item": name,
+                    "expected_unit": expected_u, "actual_unit": unit,
+                    "basis": f"原单按 {unit} 报价，常用单位为 {expected_u}，请确认工程量及计价依据",
+                })
             if cid:
                 aligned_count += 1
                 concept_rows[cid].append((row_no, name, unit_price, amount, unit))
-                # C7 单单量纲错写红线（㎡ ↔ m 跨量纲，补齐红队 A3 盲区）
-                expected_u = _concept_default_unit(onto, cid)
-                exp_dim, got_dim = _unit_dim(expected_u), _unit_dim(unit)
-                dimension_mismatch = exp_dim and got_dim and exp_dim != got_dim
-                if dimension_mismatch:
-                    unit_dim_alerts.append({
-                        "rule_id": "C7_unit_dimension_mismatch",
-                        "quote": qname,
-                        "row": row_no,
-                        "cid": cid,
-                        "item": name,
-                        "expected_unit": expected_u,
-                        "actual_unit": unit,
-                        "basis": f"标准工序 {cid} 默认量纲为 {expected_u}（{exp_dim}），该行误写为 {unit}（{got_dim}），存在数量级偏差风险",
-                    })
                 if cid not in onto.fee_ids:
                     reason = next((message for condition, message in (
                         (align_conf < 0.90, "工序对齐证据不足"),
-                        (dimension_mismatch, "计价量纲与标准工序不符"),
+                        (expected_u, "计价量纲与标准工序不符"),
                         (not unit or unit in {"项", "批"}, "计价单位缺失或为整项、整批"),
                         (unit_price <= 0 or amount <= 0 or is_gift, "缺少正价或标为赠送减免"),
                         (bool(hit_kw), "存在待确认的结算条款"),
@@ -314,7 +302,8 @@ def analyze_clearance(quotes, audit_result=None, onto=None):
 
         # 结合内核审计结果提取漏项补价与重复剔除
         ar = audit_result.get(qname, {}) if isinstance(audit_result, dict) else {}
-        nominal_total = _safe_float(ar.get("total"), round(total_amount, 2))
+        # 比较金额须保留明细里的负数，敞口比例才使用正金额之和。
+        nominal_total = _safe_float(ar.get("total"), round(signed_total, 2))
         missing_est = _safe_float(ar.get("missing_cost"), 0.0)
         dup_est = _safe_float(
             ar.get("duplicate_cut") if ar.get("duplicate_cut") is not None else ar.get("dup_cost"),

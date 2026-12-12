@@ -23,6 +23,7 @@ import json
 import os
 import re
 import statistics
+import unicodedata
 from collections import defaultdict
 from datetime import datetime
 
@@ -412,7 +413,10 @@ def reference_book():
     return _REF_BOOK
 
 
-def find_missing(quote, others, template, onto, rule, coverage=None):
+TEMPLATE_NAMES = {"old_house": "老房翻新", "new_house": "新房毛坯"}
+
+
+def find_missing(quote, others, template, onto, rule, coverage=None, *, template_key=None):
     have = {r["cid"] for r in quote["rows"] if r["cid"]}
     have_cats = {onto.by_id[c].get("c") for c in have if c in onto.by_id}
     texts = [_row_text(r) for r in quote["rows"]]
@@ -430,6 +434,8 @@ def find_missing(quote, others, template, onto, rule, coverage=None):
         """模板项是否已被满足：概念命中，或行项文本里出现其证据词。"""
         return cid in have or bool(_evidence_hit(ev.get(cid, []), texts))
 
+    possible_paint = [str(r["no"]) for r in quote["rows"]
+                      if PAINT_DESCRIPTION.search(norm(PAREN.sub("", r["name"])))] if "topcoat" in template else []
     out = []
     for cid in template:
         if cid in have:
@@ -451,13 +457,18 @@ def find_missing(quote, others, template, onto, rule, coverage=None):
             if _evidence_hit(keys, summary_texts):
                 continue
         refs = []
+        held = False
         for o in others:
-            vals = [r["amount"] for r in o["rows"] if r.get("cid") == cid and r["amount"] > 0]
+            candidates = [r for r in o["rows"] if r.get("cid") == cid and r["amount"] > 0]
+            if any(conflicting_unit(r, onto) for r in candidates):
+                held = True
+                continue
+            vals = [r["amount"] for r in candidates]
             if vals:
                 refs.append({"quote": o["label"], "amount": round(statistics.median(vals), 2)})
         # 参照金额三级退回：同批其他报价（最可比）→ 参照价库（量级）→ 无参照（留空）。
         ref_basis = "batch" if refs else None
-        if not refs:
+        if not refs and not held:
             bk = reference_book()["items"].get(cid) or {}
             if bk.get("amount_median"):
                 refs = [{"quote": "参照价库（%d 份家装中位）" % (bk.get("n_docs") or 0),
@@ -465,7 +476,8 @@ def find_missing(quote, others, template, onto, rule, coverage=None):
                 ref_basis = "corpus"
         ref_amt = round(statistics.median([x["amount"] for x in refs]), 2) if refs else None
         c = confidence(rule["strength"], 0.95, 0.90, True)
-        basis = "标准工序模板（老房翻新）；概念对齐与文本证据词两路均未命中"
+        template_label = TEMPLATE_NAMES.get(template_key, "当前范围")
+        basis = f"标准工序模板（{template_label}）；概念对齐与文本证据词两路均未命中"
         formula = "T \\ S（模板必做项 − 实列项），再扣除文本证据命中项"
         absorbers = [a for a in absorbed_by.get(cid, []) if present(a)]
         if absorbers:
@@ -474,6 +486,17 @@ def find_missing(quote, others, template, onto, rule, coverage=None):
             basis = "未单列，但复合工序「%s」已在报价中，可能已含" % "／".join(
                 onto.by_id[a]["n"] for a in absorbers if a in onto.by_id)
             formula = "T \\ S 未命中，且存在可吸收它的复合工序"
+        # 描述只说明有涂刷作业，不能据此认定已含面漆，亦不能再自动加一笔面漆钱。
+        uncertain = possible_paint if cid == "topcoat" else []
+        if uncertain:
+            basis = "序号 %s 已列涂刷作业，是否含面漆待确认，暂不估价" % "、".join(uncertain)
+            formula = "核对涂刷范围与面漆工序是否重叠"
+            refs, ref_amt = [], None
+        elif held and not refs:
+            basis += "；同批参照单位待核对，暂不估价"
+        if uncertain or (held and not refs):
+            ref_basis = "hold"
+            c = min(c, 0.85)
         out.append({"cid": cid, "concept": onto.by_id[cid]["n"], "rule": rule["id"],
                     "ref_amount": ref_amt, "ref_source": refs, "ref_basis": ref_basis,
                     "confidence": c, "tier": tier(c),
@@ -550,6 +573,10 @@ def find_duplicates(quote, onto, rule_pair, rule_same, template):
             by_cid[(r["cid"], _zone(r))].append(r)
     for (cid, zone), lines in by_cid.items():
         if len(lines) >= 2:
+            if any(conflicting_unit(x, onto) for x in lines):
+                # 同名行尚不能统一计量时，先问清单位，不自动扣减。
+                excluded += 1
+                continue
             variants = {_variant_residual(onto, x) for x in lines}
             if len(variants) > 1:
                 excluded += 1
@@ -594,7 +621,7 @@ def find_duplicates(quote, onto, rule_pair, rule_same, template):
             else:
                 hit = d_rows
                 scope = "未标分区（保守全保留）"
-            if not hit:
+            if not hit or any(conflicting_unit(x, onto) for x in c_rows + hit):
                 continue
             amt = round(sum(r["amount"] for r in hit), 2)
             c = confidence(rule_pair["strength"], 0.95, 0.9, True)
@@ -641,9 +668,52 @@ def find_vague(quote, rule):
     return out
 
 
+# 仅对量纲有明确依据的工序提示复核。柜体、美缝等允许多种计价方式。
+DIMENSION_CHECKS = frozenset({
+    "tile_floor", "tile_wall", "large_tile_wall", "level_floor", "level_wall",
+    "wall_base", "demo_putty", "putty", "primer", "topcoat", "waterproof",
+    "wp_protect", "wp_height", "mesh", "skirting", "tile_corner", "gypsum_line",
+    "corner_straight", "water_pipe", "drain_pipe", "pipe", "wire", "chase",
+})
+# 名称可说明计量方式，却未必能区分面漆、底漆、基层。只提示单位，不据此补全工序。
+PAINT_DESCRIPTION = re.compile(r"(?:墙面|顶面|天花板?)(?:粉刷|涂刷|刷漆|乳胶漆)$")
+TILE_DESCRIPTION = re.compile(r"(?:墙砖|地砖)铺贴$")
+
+
+def conflicting_unit(row, onto):
+    """返回应复核的参考单位。未知单位、低可信模糊匹配和多口径工序不推断。"""
+    actual = unit_dim(row.get("unit"))
+    if actual not in {"area", "length"}:
+        return None
+    cid = row.get("cid")
+    expected = None
+    if cid in DIMENSION_CHECKS and row.get("align_conf", 0) >= 0.90:
+        expected = onto.by_id.get(cid, {}).get("u")
+    else:
+        name = norm(PAREN.sub("", row.get("name") or ""))
+        if PAINT_DESCRIPTION.search(name) and "topcoat" in onto.by_id:
+            expected = "㎡"
+        elif TILE_DESCRIPTION.search(name) and "tile_floor" in onto.by_id:
+            expected = "㎡"
+    if {actual, unit_dim(expected)} == {"area", "length"}:
+        return expected
+    return None
+
+
 def find_unit_anomaly(quote, onto, rule):
     out = []
     for r in quote["rows"]:
+        expected = conflicting_unit(r, onto)
+        if expected:
+            actual = r["unit"]
+            basis = f"序号 {r['no']} 的「{r['name']}」按 {actual} 报价，常用单位为 {expected}"
+            c = min(0.89, confidence(rule["strength"], 0.95, r["align_conf"], False))
+            out.append({"cid": r["cid"], "concept": r["name"], "line": r["no"],
+                        "issue": f"计量口径待核对（原单 {actual}，常用 {expected}），请确认工程量和单价",
+                        "actual_unit": actual, "expected_unit": expected, "spec": r.get("spec") or "",
+                        "rule": rule["id"], "confidence": c, "tier": tier(c),
+                        "evidence": {"basis": basis, "formula": "面积与长度无法直接换算，保留原报价"}})
+            continue
         if not r["cid"]:
             continue
         # 单位异常规则依赖本体里声明的「默认单位」。这不是所有领域都需要的字段
@@ -839,8 +909,8 @@ def find_split(quote, rule, onto, template):
     return out
 
 
-# 单位归一化：比价时真正致命的是「量纲不同」（面积按米报，数量差 10 倍），
-# 而不是写法不同（m2 / ㎡ / 平方米 是同一个东西）。不归一化会把
+# 单位归一化：面积和长度不同，不能在缺少施工范围时直接换算。
+# m2 / ㎡ / 平方米 是同一单位。不归一化会把
 # 「m2 vs ㎡」「M vs m」「只 vs 套 vs 樘」全报成风险——实测 5 份真实单据
 # 27 条里有 17 条属于这类等价写法，属于噪声。
 UNIT_DIM = {
@@ -857,7 +927,9 @@ UNIT_DIM = {
 
 def norm_unit(unit):
     """把单位写法压成可比较的键：去空格、全角转半角、平方符号统一。"""
-    return (unit or "").strip().replace(" ", "").replace("²", "2").lower()
+    # 仅归一宽字符和上标，保留 ㎡ 的原键，避免改变历史单位索引。
+    key = "".join(str(unit or "").split())
+    return key if key == "㎡" else unicodedata.normalize("NFKC", key).lower()
 
 
 def pricing_unit(unit):
@@ -875,10 +947,7 @@ def unit_dim(unit):
 
     认不出就不判——宁可漏报也不把「看不懂的单位」当成风险。
     """
-    s = norm_unit(unit)
-    if not s:
-        return None
-    return UNIT_DIM.get(s)
+    return UNIT_DIM.get(pricing_unit(unit))
 
 
 def _row_no_key(no):
@@ -1044,7 +1113,7 @@ def audit(quotes, onto, templates, rules, coverage=None, template_key="old_house
             tol = max(1.0, abs(rc["grand"]["amount"]) * pct)
             rc["ok"] = abs(rc["diff"]) <= tol
         others = [x for x in quotes if x is not q]
-        missing = (find_missing(q, others, template, onto, R["R1_missing_item"], coverage)
+        missing = (find_missing(q, others, template, onto, R["R1_missing_item"], coverage, template_key=template_key)
                    if on("R1_missing_item") else [])
         dups, dup_excluded = find_duplicates(
             q, onto, R["R2_duplicate_known"], R["R3_duplicate_same_concept"], template)
@@ -1098,10 +1167,10 @@ def audit(quotes, onto, templates, rules, coverage=None, template_key="old_house
 
 
 def build_markdown(quotes, res):
-    L = ["# 装明白 · 报价审计报告（引擎 v0.2）\n",
-         "> 输入：三家报价单（80㎡ 老房翻新）。只做计费核对，**不判断贵不贵**；低置信度结论只进待确认清单。\n",
+    L = ["# 装明白 · 报价审计报告\n",
+         f"> 输入：{len(quotes)} 份报价单。只做计费核对，**不判断贵不贵**；低置信度结论只进待确认清单。\n",
          "\n## 一、总览\n",
-         "| 公司 | 报价总价 | 漏项补项成本 | 重复计价剔除 | 真实成本（补漏−剔重） | 风险敞口 | 漏项 | 重复 | 口径/算术风险 |",
+         "| 公司 | 报价总价 | 漏项补项成本 | 重复计价剔除 | 调整后估算（补漏−剔重） | 风险敞口 | 漏项 | 重复 | 口径/算术风险 |",
          "|---|---:|---:|---:|---:|---|---:|---:|---:|"]
     for q in quotes:
         r = res[q["label"]]
@@ -1110,15 +1179,15 @@ def build_markdown(quotes, res):
         L.append(f"| {q['label']} | {fmt_money(q['total'])} | {fmt_money(r['missing_cost'])} | "
                  f"{fmt_money(r['duplicate_cut'])} | {fmt_money(r['effective'])} | {exp_s} | {len(r['missing'])} | "
                  f"{len(r['duplicates'])} | {len(r['risks'])} |")
-    L.append("\n**口径**：漏项成本=按同批报价横向参照补齐要花的钱（不是省钱）；重复计价剔除=可从总价砍掉的重复项；"
-             "真实成本=总价+漏项−重复；风险敞口单列，不计入。\n")
-    cn = ["二", "三", "四", "五", "六"]
+    L.append("\n调整后估算 = 原报价 + 自动档补项估算 − 自动档重复核减。补项参考同批报价或参照价库，开口条款单列。\n")
+    cn = list("二三四五六七八九十") + [str(i) for i in range(11, len(quotes) + 4)]
     for i, q in enumerate(quotes):
         r = res[q["label"]]
         L.append(f"\n## {cn[i]}、{q['label']} 明细（{q['file']}）\n")
         L.append(f"总价 **{fmt_money(q['total'])}**；漏项补项 **{fmt_money(r['missing_cost'])}**；"
-                 f"重复剔除 **{fmt_money(r['duplicate_cut'])}**；真实成本 **{fmt_money(r['effective'])}**。\n")
-        L.append("\n### 漏项（对照老房翻新模板）\n")
+                 f"重复剔除 **{fmt_money(r['duplicate_cut'])}**；调整后估算 **{fmt_money(r['effective'])}**。\n")
+        template_name = TEMPLATE_NAMES.get(r.get("template_key"), "所选")
+        L.append(f"\n### 漏项（对照{template_name}模板）\n")
         if r["missing"]:
             L.append("| 工序 | 参照金额 | 参照来源 | 置信度 | 档位 | 公式 |")
             L.append("|---|---:|---|---:|---|---|")
@@ -1168,7 +1237,7 @@ def build_markdown(quotes, res):
     else:
         L.append("无跨单单位差异。\n")
     L.append(f"\n## {cn[len(quotes)+1]}、结论口径（对外话术）\n")
-    L.append("- 本报告**不判断哪家便宜**，只回答：缺了什么、重了什么、哪些口径不可核、按同批参照补漏后真实成本是多少。\n")
+    L.append("- 本报告**不判断哪家便宜**，只回答：缺了什么、重了什么、哪些口径不可核、调整后的估算是多少。\n")
     L.append("- 最低报价不等于最低成本：补齐漏项后排序会变化；开口项另计敞口。\n")
     L.append("- 低置信度结论不进入核减金额，只进入待确认清单——**宁可少报，不可错报**。\n")
     return "\n".join(L)
@@ -1245,12 +1314,12 @@ footer code{font-family:ui-monospace,Menlo,monospace}
 <div class="concl">
 <h2><span class="idx">{{CONCL_IDX}}</span>结论口径</h2>
 <ul>
-<li>本报告不判断哪家便宜，只回答：缺了什么、重了什么、哪些口径不可核、补漏后真实成本是多少。</li>
+<li>本报告不判断哪家便宜，只回答：缺了什么、重了什么、哪些口径不可核、调整后的估算是多少。</li>
 <li>最低报价不等于最低成本：补齐漏项后排序会变化；开口项另计敞口。</li>
 <li>低置信度结论不进入核减金额，只进入待确认清单——宁可少报，不可错报。</li>
 </ul>
 </div>
-<footer><div>装明白 v0.2 引擎自动生成｜证据链：原表行号 + 对照基准 + 计算公式 + 置信度</div><div>判定指纹 <code>{{FP}}</code>｜ECE 校准报告见评测文档</div></footer>
+<footer><div>装明白审计引擎自动生成｜证据链：原表行号 + 对照基准 + 计算公式 + 置信度</div><div>判定指纹 <code>{{FP}}</code>｜ECE 校准报告见评测文档</div></footer>
 </div></body></html>"""
 
 
@@ -1313,14 +1382,16 @@ def _missing_note(missing):
     所以「没金额」不等于「不重要」，必须说清楚，否则会被读成「这条可以忽略」。
     """
     corpus = [m for m in missing if m.get("ref_basis") == "corpus"]
-    noamt = [m for m in missing if not m["ref_amount"]]
+    noamt = [m for m in missing if not m["ref_amount"] and m.get("ref_basis") != "hold"]
+    held = [m for m in missing if m.get("ref_basis") == "hold"]
     parts = []
     if corpus:
         parts.append("其中 <b>%d 条</b>金额取自「参照价库」——本项目 4 份家装单据同工序金额的中位数，"
                      "<b>不是市场行情价</b>，只用来估算补上这项要多少钱的量级。" % len(corpus))
     if noamt:
-        parts.append("<b>%d 条没有金额</b>：这类工序在 4 份真实单据里从未单列计价（闭水试验、打压试验、"
-                     "挂网、打胶等多为工艺项），只能要求补做、不能估钱——宁可留空，不可编数。" % len(noamt))
+        parts.append("<b>%d 条暂无参照金额</b>，请确认是否施工、是否已含及验收要求。" % len(noamt))
+    for m in held:
+        parts.append("<b>%s</b>　%s" % (_esc(m["concept"]), _esc(m["evidence"]["basis"])))
     if not parts:
         return ""
     return '<div class="note">' + "".join("<div>%s</div>" % p for p in parts) + "</div>"
@@ -1330,12 +1401,13 @@ def build_html(quotes, res):
     fp = _report_fingerprint(res)
     doc_no = "№ ZMB-%s-%s" % (datetime.now().strftime("%Y%m%d"), fp[:4])
     title = "%d 家报价 · 可计算审计" % len(quotes) if len(quotes) > 1 else "单份报价 · 可计算审计"
+    scene = quotes[0].get("scene") or ("多单对比" if len(quotes) > 1 else "单份核对")
     meta = ("%s ｜ 生成于 %s ｜ 判定结果可由 <code>out/audit_result.json</code> 逐条复核"
-            % (quotes[0].get("scene", "多单对比场景"), datetime.now().strftime("%Y-%m-%d %H:%M")))
+            % (_esc(scene), datetime.now().strftime("%Y-%m-%d %H:%M")))
     kpis = []
     for q in quotes:
         r = res[q["label"]]
-        kpis.append('<div class="kpi"><div class="l">%s · 真实成本</div>'
+        kpis.append('<div class="kpi"><div class="l">%s · 调整后估算</div>'
                     '<div class="v">%s <small>元</small></div>'
                     '<div class="n">报价 %s ｜ 漏项 %d 项 ｜ 重复 %d 项</div></div>' %
                     (_esc(q["label"]), fmt_money(r["effective"]), fmt_money(q["total"]),
@@ -1356,17 +1428,16 @@ def build_html(quotes, res):
                      fmt_money(r["duplicate_cut"]), fmt_money(r["effective"]), pct,
                      exp_s, len(r["missing"]), len(r["duplicates"]), len(r["risks"])))
     summary = ("<table><tr><th>公司</th><th class='num'>报价总价</th><th class='num'>漏项补项</th>"
-               "<th class='num'>重复剔除</th><th class='num'>真实成本</th><th class='num'>风险敞口</th>"
+               "<th class='num'>重复剔除</th><th class='num'>调整后估算</th><th class='num'>风险敞口</th>"
                "<th class='num'>漏项</th><th class='num'>重复</th><th class='num'>口径风险</th></tr>"
                + "".join(rows) + "</table>")
-    note = ("漏项成本 = 按同批报价横向参照补齐要花的钱（不是省钱）；重复计价剔除 = 可从总价砍掉的重复项；"
-            "真实成本 = 总价 + 漏项 − 重复；风险敞口单列，不计入。")
-    tpl_name = {"old_house": "老房翻新", "new_house": "新房毛坯"}
+    note = ("调整后估算 = 原报价 + 自动档补项估算 − 自动档重复核减。补项参考同批报价或参照价库，"
+            "开口条款单列。实际费用以双方确认的施工范围和合同为准。")
     scope_name = {"full": "全包（含主材）", "base": "基础施工（主材另计）"}
     r0 = res[quotes[0]["label"]]
     note += ("<br><b>本次口径</b>：模板「%s」%d 项（完整 %d 项）｜报价范围「%s」。"
              "范围只减少「要求项」，不改任何已列项的判定。" % (
-                 tpl_name.get(r0.get("template_key"), r0.get("template_key")),
+                 _esc(TEMPLATE_NAMES.get(r0.get("template_key"), r0.get("template_key"))),
                  r0.get("template_size") or 0, r0.get("template_full_size") or 0,
                  scope_name.get(r0.get("scope"), r0.get("scope"))))
     secs = []
@@ -1375,7 +1446,7 @@ def build_html(quotes, res):
         r = res[q["label"]]
         idx += 1
         h = ["<h2><span class='idx'>%02d</span>%s 明细</h2>" % (idx, _esc(q["label"])),
-             "<p>总价 <b>%s</b>；漏项补项 <b>%s</b>；重复剔除 <b>%s</b>；真实成本 <b>%s</b>。</p>" %
+             "<p>总价 <b>%s</b>；漏项补项 <b>%s</b>；重复剔除 <b>%s</b>；调整后估算 <b>%s</b>。</p>" %
              (fmt_money(q["total"]), fmt_money(r["missing_cost"]), fmt_money(r["duplicate_cut"]), fmt_money(r["effective"]))]
         pr = r.get("pricing") or {}
         if pr:
@@ -1403,7 +1474,7 @@ def build_html(quotes, res):
             h.append("</table>")
         if r["risks"]:
             h.append("<table><tr><th>行号</th><th>项目</th><th>问题</th><th>依据</th><th>档位</th></tr>")
-            for x in r["risks"][:12]:
+            for x in r["risks"]:
                 ln = x.get("line") or ",".join(x.get("lines", []))
                 h.append("<tr><td class='evid'><code>%s</code></td><td>%s</td><td>%s</td>"
                          "<td class='evid'>%s</td><td><span class='tag %s'>%s</span></td></tr>" %

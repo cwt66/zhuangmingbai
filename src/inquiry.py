@@ -103,19 +103,21 @@ def build(quote, res, cross_unit=None):
         items = []
         for i, m in enumerate(miss, 1):
             tier = "建议复核" if m.get("tier") != "auto" else "确定漏项"
-            basis = "对照标准工序模板；概念对齐与文本证据两路均未命中"
+            basis = (m.get("evidence") or {}).get("basis") or "对照标准工序模板；概念对齐与文本证据两路均未命中"
             if m.get("ref_amount"):
                 basis += "；参照金额 %s 元（%s）" % (
                     _fmt(m["ref_amount"]),
                     (m.get("ref_source") or [{}])[0].get("quote", "参照"))
             ask = ASK["missing_priced"] if m.get("ref_amount") else ASK["missing_process"]
+            if m.get("ref_basis") == "hold":
+                ask = "请确认是否已包含该工序，并标明对应行。如需另计，请列出计量单位、工程量和单价。"
             items.append({"no": i, "subject": "%s（%s）" % (m["concept"], tier),
                           "ask": ask, "basis": basis,
                           # 机器可核对的锚点：新版里这个 cid 出现没出现，就能判「落实没落实」
                           "kind": "missing", "cid": m.get("cid")})
         sections.append({
             "title": "请补齐或说明的工序（%d 项）" % len(miss),
-            "intro": "以下工序是同类报价的常规必做项，本单未见。请逐项答复是否包含。",
+            "intro": "以下工序未单列或范围仍不明确，请逐项答复是否已含。",
             "items": items})
 
     dups = res.get("duplicates") or []
@@ -166,7 +168,14 @@ def build(quote, res, cross_unit=None):
         cross = res.get("cross_unit") or res.get("_cross_unit") or []
     label = quote.get("label")
     mine_rows = [x for x in cross if label in (x.get("by_quote") or {})]
-    if mine_rows:
+    unit_reviews = [x for x in res.get("risks", []) if x.get("expected_unit")
+                    and x.get("rule") == "R6_unit_anomaly"]
+    # 本单只有同一工序的面积与长度冲突时，保留更具体的行级问询。
+    local_cids = {x["cid"] for x in unit_reviews if x.get("cid")}
+    mine_rows = [x for x in mine_rows if not (
+        x.get("cid") in local_cids and set(x.get("dims") or []) == {"area", "length"}
+        and len(x["by_quote"]) == 1)]
+    if mine_rows or unit_reviews:
         items = []
         for i, x in enumerate(mine_rows, 1):
             by = x.get("by_quote") or {}
@@ -194,11 +203,20 @@ def build(quote, res, cross_unit=None):
                           "cross_quote": bool(others),
                           "target_dims": sorted({pipeline.unit_dim(u) for units in others.values()
                                                  for u in units} - {None, "item"})})
+        for x in unit_reviews:
+            line, actual, expected = x["line"], x["actual_unit"], x["expected_unit"]
+            # 不把不同名称的未对齐工序归入同一个空 cid。
+            items.append({
+                "no": len(items) + 1, "kind": "unit_review", "cid": x["cid"],
+                "subject": f'序号 {line} {x["concept"]}（计量口径）',
+                "ask": f"该行按「{actual}」报价，常用单位为「{expected}」。请确认施工范围、"
+                       "工程量和单价，若采用其他计价方式，请书面说明折算依据。",
+                "basis": x["evidence"]["basis"], "line": line, "name": x["concept"],
+                "spec": x["spec"], "expected_unit": expected,
+            })
         sections.append({
             "title": "请确认的计量口径（%d 项）" % len(items),
-            "intro": "这些项目的计量单位不是同一量纲（面积 / 长度 / 个数），单看单价会得出"
-                     "相反的结论。不是谁报错了，是比价前必须先换算——请对方给出折算关系，"
-                     "或直接按统一口径重报一次。",
+            "intro": "请核对下列计量方式。面积与长度无法直接换算，确认施工范围和计量依据后再比较单价。",
             "items": items})
 
     obs = res.get("obligations") or []
